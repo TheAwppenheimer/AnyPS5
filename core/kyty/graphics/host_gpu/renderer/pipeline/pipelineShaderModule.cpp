@@ -117,7 +117,7 @@ void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t
 }
 
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native) {
-	if (!Config::RayTracingEmulation() && (stage == ShaderType::Compute || stage == ShaderType::Pixel)) {
+	if (!Config::RayTracingEmulation()) {
 		key.push_back(0x5254454du);
 	}
 	if (native && stage == ShaderType::Pixel && RayTracing::NativeTraversals() && Config::RayTracingOracle() != 0) {
