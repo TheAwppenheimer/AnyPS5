@@ -112,10 +112,14 @@ void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t
 	options.native_ray_tracing = native;
 	options.ray_stats          = native && Config::RayTracingStatsEnabled();
 	options.rt_oracle          = native ? Config::RayTracingOracle() : 0u;
+	options.rt_emulation       = Config::RayTracingEmulation();
 	options.wave_lane_pairs    = lane_pairs;
 }
 
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native) {
+	if (!Config::RayTracingEmulation() && (stage == ShaderType::Compute || stage == ShaderType::Pixel)) {
+		key.push_back(0x5254454du);
+	}
 	if (native && stage == ShaderType::Pixel && RayTracing::NativeTraversals() && Config::RayTracingOracle() != 0) {
 		key.push_back(0x52544f00u | Config::RayTracingOracle());
 		if (Config::RayTracingStatsEnabled()) {
