@@ -17,6 +17,7 @@
 #include <vector>
 
 bool TestFixedLoopTail();
+bool TestLoopGuardBarriers();
 
 namespace {
 
@@ -568,6 +569,14 @@ int main(int argc, char** argv) {
 			return 1;
 		}
 		std::printf("fixed-loop-tail: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "loop-guard-barriers") {
+		found = true;
+		if (!TestLoopGuardBarriers()) {
+			std::printf("loop-guard-barriers: FAILED\n");
+			return 1;
+		}
+		std::printf("loop-guard-barriers: ok\n");
 	}
 	if (argc < 2 || std::string_view(argv[1]) == "float-mode-bits") {
 		found = true;
