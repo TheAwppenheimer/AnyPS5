@@ -238,7 +238,8 @@ public:
     explicit ReplayFlip(Frames& frames) : frames(frames) {}
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override { frames.MarkReady(); }
     void Fail(std::exception_ptr error) noexcept override { frames.Failed(error); }
-    std::optional<AgcDriver::DisplayBuffer> Source() override { return std::nullopt; }
+    std::optional<AgcDriver::DisplayBuffer> Source() override { return presented; }
+    static inline std::optional<AgcDriver::DisplayBuffer> presented;
 
 private:
     Frames& frames;
@@ -708,9 +709,18 @@ struct Replay {
             if (!parkedAsCaptured) restoreAtCapturedPark(call);
             return;
         }
+        case FrameCallKind::DisplayBuffer:
+            if (std::getenv("APS5_REPLAY_PRESENT") != nullptr && call.values.size() >= 9) {
+                AgcDriver::DisplayBuffer buffer{};
+                buffer.address = call.address;
+                buffer.pixelFormat = call.values[1];
+                buffer.width = static_cast<std::uint32_t>(call.values[2]);
+                buffer.height = static_cast<std::uint32_t>(call.values[3]);
+                ReplayFlip::presented = buffer;
+            }
+            return;
         case FrameCallKind::FrameStart:
         case FrameCallKind::End:
-        case FrameCallKind::DisplayBuffer:
             return;
         }
         throw std::runtime_error("frame replay: unknown call kind");

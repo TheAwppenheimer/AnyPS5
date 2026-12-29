@@ -58,7 +58,7 @@ struct TextureCache::WriteBack {
 namespace {
 
 constexpr uint64_t NumFramesBeforeRemoval = 16;
-constexpr size_t   MaxParkedImages  = 8;
+constexpr size_t   MaxParkedImages  = 12;
 constexpr uint64_t ParkedImageTicks = 2048;
 constexpr uint64_t LazyReadbackBytes = 256 * 1024;
 constexpr uint64_t PartialDirtyMinSize = uint64_t {8} << 20;
@@ -1338,6 +1338,15 @@ static bool DepthTargetOutgrows(const ImageInfo& requested, const Image& cached)
 	       requested.extent.height > cached.info.extent.height;
 }
 
+// A host depth image has one stencil aspect, but a guest depth buffer may be bound with several stencil planes in turn.
+// Every plane keeps its content in a host image of its own; the depth moves along when the plane changes.
+[[gnu::noinline]] static bool SwitchesStencilPlane(const ImageInfo& requested, const ImageInfo& cached) {
+	return requested.IsDepth() && cached.IsDepth() && requested.HasStencil() && cached.HasStencil() &&
+	       requested.stencil != cached.stencil && requested.data == cached.data &&
+	       requested.resources == cached.resources && cached.resources.layers == 1 &&
+	       !LiveTest::SharedStencil();
+}
+
 bool TextureCache::DepthOverlapNeedsRecreate(const ImageInfo& requested, BindingType binding,
                                              const Image& cached) {
 	if ((!cached.info.IsDepth() && !requested.IsDepth()) ||
@@ -1366,6 +1375,7 @@ bool TextureCache::DepthOverlapNeedsRecreate(const ImageInfo& requested, Binding
 			recreate |= !cached.info.IsDepth();
 			recreate |= cached.info.IsDepth() && !(stencil_match && bpp_match);
 			recreate |= DepthTargetOutgrows(requested, cached);
+			recreate |= SwitchesStencilPlane(requested, cached.info);
 			break;
 		case BindingType::VideoOut: recreate |= cached.info.IsDepth(); break;
 	}
@@ -1401,6 +1411,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (!replacement_id) {
 		replacement_id = InsertImage(info);
 	}
+	HandOverStencilPlane(replacement_id, cached_id);
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
 	replacement.StateChanged();
@@ -2026,6 +2037,90 @@ ImageId TextureCache::FindStencilPlane(const Image& depth, GuestRange range) con
 	return {};
 }
 
+// The helpers below stay out of line: the busy functions that call them keep the control flow of the PGO profile.
+[[gnu::noinline]] static void LogImage(const char* what, ImageId id, const Image& image, size_t parked) {
+	if (LiveTest::PlaneLog()) {
+		LiveTest::Note(fmt::format("{} image {} at {:x} format {} stencil {:x} htile {:x}, {} parked", what, id.index,
+		                           image.info.data.address, static_cast<uint32_t>(image.info.pixel_format),
+		                           image.info.stencil.address, image.info.metadata.range.address, parked));
+	}
+}
+
+[[gnu::noinline]] static bool DiscardsParkedStencil(const TextureCache::ImageDesc& desc) {
+	if (desc.heap && LiveTest::PlaneLog()) {
+		LiveTest::Note(fmt::format("heap reads parked stencil {:x}", desc.info.data.address));
+	}
+	return desc.heap && LiveTest::SharedStencil();
+}
+
+[[gnu::noinline]] ImageId TextureCache::KeepStencilPlane(ImageId found, const ImageDesc& desc) const {
+	return found && desc.type == BindingType::DepthTarget && SwitchesStencilPlane(desc.info, m_slot_images[found].info)
+	           ? ImageId {}
+	           : found;
+}
+
+[[gnu::noinline]] void TextureCache::HandOverStencilPlane(ImageId replacement_id, ImageId cached_id) {
+	const auto& cached      = m_slot_images[cached_id];
+	const auto& replacement = m_slot_images[replacement_id];
+	LogImage("replace", cached_id, cached, m_parked_images.size());
+	LogImage("     by", replacement_id, replacement, m_parked_images.size());
+	if (!SwitchesStencilPlane(replacement.info, cached.info) || cached.info.metadata.kind != ImageMetadataKind::Htile) {
+		return;
+	}
+	// A clear recorded in the HTile both planes share still has to reach the image that takes over.
+	const auto meta = m_surface_metas.find(cached.info.metadata.range.address);
+	if (meta != m_surface_metas.end() && meta->second.owner == cached_id) {
+		meta->second.owner = replacement_id;
+	}
+}
+
+// Image heap slots that read a stencil copy while the depth was parked read the depth image again.
+[[gnu::noinline]] void TextureCache::ReleaseHeapStencilCopies(const Image& depth) {
+	for (const auto association: depth.stencil_ids) {
+		const auto copies = m_stencil_copies.find(association);
+		if (copies != m_stencil_copies.end() && std::ranges::any_of(copies->second, [this](ImageId copy_id) {
+			    return m_slot_images[copy_id].heap_refs.load(std::memory_order_relaxed) != 0u;
+		    })) {
+			ReleaseStencilCopies(association);
+		}
+	}
+}
+
+// The replacement has the color or depth of a parked image, but its stencil exists nowhere else.
+[[gnu::noinline]] TextureCache::ParkedImages::iterator TextureCache::OldestParkedImage() {
+	const auto oldest = std::ranges::find_if(m_parked_images, [this](const std::pair<ImageId, uint64_t>& parked) {
+		return m_slot_images[parked.first].stencil_ids.empty();
+	});
+	return oldest == m_parked_images.end() || LiveTest::SharedStencil() ? m_parked_images.begin() : oldest;
+}
+
+[[gnu::noinline]] void TextureCache::CarryStencilPlane(ImageId destination_id, ImageId source_id, GuestRange stencil) {
+	if (!source_id || source_id == destination_id) {
+		return;
+	}
+	auto& destination = m_slot_images[destination_id];
+	auto& source      = m_slot_images[source_id];
+	if (LiveTest::SharedStencil() || source.info.stencil != stencil || source.backing.image == nullptr ||
+	    destination.backing.image == nullptr || source.backing.format != destination.backing.format ||
+	    source.backing.extent != destination.backing.extent || source.backing.samples != destination.backing.samples ||
+	    source.backing.layers != 1 || destination.backing.layers != 1) {
+		return;
+	}
+	WriteBackStencilCopies(source_id);
+	m_scheduler.EndRendering();
+	const auto command = m_scheduler.Current().Handle();
+	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {}, command);
+	destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
+	vk::ImageCopy region {};
+	region.srcSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0, 1};
+	region.dstSubresource = region.srcSubresource;
+	region.extent         = destination.backing.extent;
+	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, destination.backing.image,
+	                  vk::ImageLayout::eTransferDstOptimal, 1, &region);
+	LogImage("carry stencil from", source_id, source, m_parked_images.size());
+	LogImage("                to", destination_id, destination, m_parked_images.size());
+}
+
 ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	if (!stencil.Valid()) {
 		EXIT("TextureCache: invalid stencil association range\n");
@@ -2052,6 +2147,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	auto& record = m_slot_images[association];
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
+		CarryStencilPlane(depth_id, record.depth_id, stencil);
 		ReleaseStencilCopies(association);
 		ImageInfo plane {};
 		plane.data         = stencil;
@@ -2211,8 +2307,9 @@ void TextureCache::ParkImage(ImageId id) {
 	image.StateChanged();
 	m_parked_images.emplace_back(id, m_scheduler.CurrentTick());
 	if (m_parked_images.size() > MaxParkedImages) {
-		DiscardParkedImage(m_parked_images.front().first);
-		m_parked_images.erase(m_parked_images.begin());
+		const auto oldest = OldestParkedImage();
+		DiscardParkedImage(oldest->first);
+		m_parked_images.erase(oldest);
 	}
 }
 
@@ -2229,6 +2326,7 @@ ImageId TextureCache::UnparkImage(const ImageInfo& info) {
 		RegisterImage(id);
 		StencilPlanesChanged(image);
 		WriteBackStencilCopies(id);
+		ReleaseHeapStencilCopies(image);
 		return id;
 	}
 	return {};
@@ -2246,6 +2344,7 @@ void TextureCache::StencilPlanesChanged(const Image& depth) {
 
 void TextureCache::DiscardParkedImage(ImageId id) {
 	auto& image = m_slot_images[id];
+	LogImage("discard", id, image, m_parked_images.size());
 	for (const auto association: std::exchange(image.stencil_ids, {})) {
 		FreeImage(association);
 	}
@@ -2560,7 +2659,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			    desc.info.guest_format == Prospero::BufferFormat::k8UInt) {
 				if (!m_slot_images[image.depth_id].registered) {
 					if ((desc.type == BindingType::Texture || desc.type == BindingType::Storage) &&
-					    !desc.heap) {
+					    !DiscardsParkedStencil(desc)) {
 						stencil_copy = FindStencilCopy(id, desc.info);
 						break;
 					}
@@ -2585,6 +2684,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		if (stencil_copy) {
 			return stencil_copy;
 		}
+		result = KeepStencilPlane(result, desc);
 		const bool same_backing = static_cast<bool>(result);
 
 		if (!result && !speculative && desc.type == BindingType::Texture && !desc.heap) {

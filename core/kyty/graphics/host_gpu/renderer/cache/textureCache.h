@@ -208,6 +208,8 @@ private:
 	};
 	using PendingMetaClears = std::map<uint64_t, PendingMetaClear>;
 
+	using ParkedImages = std::vector<std::pair<ImageId, uint64_t>>;
+
 	struct MetaDataInfo {
 		std::bitset<8192> clear_mask;
 		ImageId owner;
@@ -446,6 +448,11 @@ private:
 	void               CopyImage(ImageId destination, ImageId source);
 	[[nodiscard]] ImageId FindStencilPlane(const Image& depth, GuestRange range) const;
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil) KYTY_REQUIRES(m_lock);
+	void CarryStencilPlane(ImageId destination, ImageId source, GuestRange stencil) KYTY_REQUIRES(m_lock);
+	[[nodiscard]] ImageId KeepStencilPlane(ImageId found, const ImageDesc& desc) const KYTY_REQUIRES(m_lock);
+	void                  HandOverStencilPlane(ImageId replacement, ImageId cached) KYTY_REQUIRES(m_lock);
+	void                  ReleaseHeapStencilCopies(const Image& depth) KYTY_REQUIRES(m_lock);
+	[[nodiscard]] ParkedImages::iterator OldestParkedImage() KYTY_REQUIRES(m_lock);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageViewDesc(const ImageDesc& desc) const;
 
@@ -499,7 +506,7 @@ private:
 	std::unordered_map<ImageId, std::vector<ImageId>> m_depth_copies;
 	std::unordered_map<ImageId, ImageId>              m_depth_feedback_copies;
 	std::unordered_map<ImageId, std::vector<ImageId>> m_stencil_copies;
-	std::vector<std::pair<ImageId, uint64_t>>         m_parked_images;
+	ParkedImages                                      m_parked_images;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	Common::AnnotatedMutex                            m_pending_meta_lock;
 	PendingMetaClears                                 m_pending_meta_clears KYTY_GUARDED_BY(m_pending_meta_lock);
