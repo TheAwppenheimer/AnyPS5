@@ -989,6 +989,66 @@ const char* CheckStoredClearValue(GraphicContext& graphics, uint64_t base, Layer
 	return nullptr;
 }
 
+// A tile that is streamed in replaces the page below a texture. The new mapping is not write protected, so the data that
+// arrives in it goes unreported: the texture may only be right because the map itself makes it read its memory again.
+const char* CheckMapRefreshesImage(GraphicContext& graphics, uint64_t base) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	auto& buffers = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	constexpr uint32_t Side = 64;
+	constexpr uint64_t Bytes = uint64_t {Side} * Side * sizeof(uint32_t);
+	const auto store = [&](uint32_t value) {
+		const std::vector<uint32_t> words(Bytes / sizeof(uint32_t), value);
+		return Libs::LibKernel::Memory::TryWriteBacking(base, words.data(), Bytes);
+	};
+	if (!store(CpuValue)) {
+		return "could not write the texture backing";
+	}
+	ImageInfo info;
+	info.data.address = base;
+	info.pixel_format = vk::Format::eR32Uint;
+	info.guest_format = Prospero::BufferFormat::k32UInt;
+	info.extent = vk::Extent3D {Side, Side, 1};
+	info.pitch = Side;
+	info.bytes_per_block = sizeof(uint32_t);
+	info.UpdateSize();
+	TextureCache::ImageDesc desc {.info = info};
+	desc.view_info.format = info.pixel_format;
+	const auto id = textures.FindImage(desc);
+	const auto holds = [&](uint32_t value) {
+		textures.UpdateImage(id);
+		Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, Bytes);
+		const std::array copies {vk::BufferImageCopy {0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1}, {}, info.extent}};
+		textures.GetImage(id).Download(copies, readback.Handle(), 0, Bytes);
+		const auto tick = scheduler.CurrentTick();
+		scheduler.Wait(tick);
+		scheduler.WaitPriorityOperations(tick);
+		readback.Invalidate(0, Bytes);
+		std::vector<uint32_t> actual(Bytes / sizeof(uint32_t));
+		std::memcpy(actual.data(), readback.Mapped().data(), Bytes);
+		return std::ranges::all_of(actual, [&](uint32_t word) { return word == value; });
+	};
+	const char* failure = nullptr;
+	if (!holds(CpuValue)) {
+		failure = "the texture did not take its first content from memory";
+	} else if (!store(ImageValue)) {
+		failure = "could not replace the texture backing";
+	} else if (!holds(CpuValue)) {
+		failure = "the unreported write reached the texture, so the check below proves nothing";
+	} else {
+		renderer.MapMemory(base, Bytes / 4);
+		if (!holds(ImageValue)) {
+			failure = "a page mapped under a texture did not make it read its memory again";
+		}
+	}
+	(void)buffers.DropFreedRange(base, Bytes, nullptr, nullptr);
+	return failure;
+}
+
 const char* CheckStoredClears(GraphicContext& graphics, uint64_t base) {
 	struct Case {
 		LayerFormat format;
@@ -1093,6 +1153,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 			failure = CheckFilledMetaClearReachesBind(graphics, depth_address);
 			if (failure == nullptr) {
 				failure = CheckStoredClears(graphics, (depth_address + 0xffff) & ~uint64_t {0xffff});
+			}
+			if (failure == nullptr) {
+				failure = CheckMapRefreshesImage(graphics, (depth_address + 0xffff) & ~uint64_t {0xffff});
 			}
 			if (sceKernelMunmap(depth_address, DepthGuestBytes) != 0 && failure == nullptr) {
 				failure = "could not unmap the depth backing";

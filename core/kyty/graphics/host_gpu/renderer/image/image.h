@@ -227,7 +227,6 @@ public:
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> untracked_holes;
-	bool             partial_candidate = false;
 	ImageId          depth_id {};
 	uint64_t         write_count        = 0;
 	uint64_t         gpu_write_sequence = 0;

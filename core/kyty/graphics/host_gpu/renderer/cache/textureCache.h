@@ -103,9 +103,7 @@ public:
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void MapMemory(uint64_t address, uint64_t size);
-	[[nodiscard]] bool HasPartialCandidates() const noexcept {
-		return m_partial_candidates.load(std::memory_order_relaxed) != 0;
-	}
+	[[nodiscard]] bool HasImages(uint64_t address, uint64_t size) const;
 	void ProcessDownloadImages();
 	[[nodiscard]] bool StorageReadbackEnabled() const { return m_readback_storage_images; }
 	[[nodiscard]] bool WriteBackImages();
@@ -528,7 +526,6 @@ private:
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	void             UpdateMemoryThresholds(uint64_t budget_bytes);
 	uint64_t         m_gc_tick                = 0;
-	std::atomic<uint32_t> m_partial_candidates {0};
 	uint64_t         m_image_set_epoch        = 0;
 	static constexpr uint64_t ImageSetChangeHistory = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, ImageSetChangeHistory> m_image_set_changes {};

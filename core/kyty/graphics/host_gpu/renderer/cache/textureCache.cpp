@@ -503,10 +503,6 @@ void TextureCache::RegisterImage(ImageId id) {
 	});
 	image.registered = true;
 	++image.registrations;
-	if (PartialDirtyCandidate(image)) {
-		image.partial_candidate = true;
-		m_partial_candidates.fetch_add(1, std::memory_order_relaxed);
-	}
 	image.StateChanged();
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	image.lru_tick   = m_gc_tick;
@@ -522,10 +518,6 @@ void TextureCache::UnregisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	image.HeapChanged();
 	UntrackImage(id);
-	if (image.partial_candidate) {
-		image.partial_candidate = false;
-		m_partial_candidates.fetch_sub(1, std::memory_order_relaxed);
-	}
 	ForEachPage(image.info.data.address, image.info.data.size, [this, id](uint64_t page) {
 		auto* bucket = m_image_page_table.Find(page);
 		if (bucket == nullptr) {
@@ -4184,17 +4176,31 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
+bool TextureCache::HasImages(uint64_t address, uint64_t size) const {
+	ImagePageTable::PageRange pages {};
+	return !ImagePageTable::TryGetPageRange(address, size, pages) ||
+	       m_registered_pages.Any(pages.first, pages.last_exclusive);
+}
+
+// Replacing a mapping is an unmap followed by a map. A draw between the two uploads the image again while the range is
+// unbacked, and the new mapping comes without the write protection of that upload, so nothing reports the data that
+// follows. Every image over the range therefore has to be read again once the memory is there.
 void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 	KYTY_LIVE_WATCH("map", address, size, 0);
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 8> mapped_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
-		if (image.partial_candidate && image.Overlaps(address, size)) {
+		if (image.Overlaps(address, size) && !image.IsGpuModified() &&
+		    image.info.metadata.compression == VideoOutCompression::Uncompressed) {
 			mapped_images.push_back(id);
 		}
 	});
 	for (const auto id: mapped_images) {
 		auto& owner = m_slot_images[id];
+		if (LiveTest::PlaneLog()) {
+			LiveTest::Note(fmt::format("mapped {:x} size {:x} under image {} at {:x} size {:x}", address, size, id.index,
+			                           owner.info.data.address, owner.info.data.size));
+		}
 		if (TryInvalidatePartial(owner, address, size, TRACKER_PAGE_SIZE)) {
 			continue;
 		}
