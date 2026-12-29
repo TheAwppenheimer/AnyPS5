@@ -86,6 +86,7 @@ constexpr std::string_view Names[] = {
     "KYTY_RT_EMULATION",
     "KYTY_RT_ORACLE",
     "KYTY_RT_RESULTS",
+    "KYTY_RT_SETUP_WITH_DEVICE",
     "KYTY_RT_STATS",
     "KYTY_SESSION_LOG",
     "KYTY_SHADER_CACHE",

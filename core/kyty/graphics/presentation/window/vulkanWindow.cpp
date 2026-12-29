@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
@@ -408,6 +409,20 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 	out_queue_family = best_queue_family;
 }
 
+#if defined(ANYPS5_KYTY)
+// NVIDIA's driver loads its ray tracing compiler (nvrtum64.dll) once per device. With the ray tracing extensions on it does so
+// in vkCreateDevice; with them off, in the first pipelines that need it, where two threads can race and one reads a null
+// pointer (nvoglv64.dll+0xde25a5 in 621.47). So the extensions stay on even if native ray tracing is off.
+static bool RayTracingSetupWithDevice() {
+	const char* value = std::getenv("KYTY_RT_SETUP_WITH_DEVICE");
+	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+#else
+static bool RayTracingSetupWithDevice() {
+	return false;
+}
+#endif
+
 static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
                                      std::vector<const char*> device_extensions) {
 	const auto physical_device = graphics.physical_device;
@@ -495,7 +510,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		supported.unlink<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
 	}
 	const bool ray_query_extensions =
-	    Config::NativeRtEnabled() &&
+	    (Config::NativeRtEnabled() || RayTracingSetupWithDevice()) &&
 	    HasExtension(available_extensions, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME);
@@ -518,8 +533,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
 	const bool barycentric_supported = barycentric.fragmentShaderBarycentric == VK_TRUE;
-	const bool ray_query_enabled =
+	const bool ray_query_features =
 	    acceleration_structure.accelerationStructure && ray_query.rayQuery;
+	const bool ray_query_enabled = ray_query_features && Config::NativeRtEnabled();
 	if (!barycentric_supported) {
 		Log::WriteToConsoleAndLog(
 		    "WARNING: Your GPU is not fully supported (fragmentShaderBarycentric is unavailable). "
@@ -697,6 +713,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    graphics.occlusion_queries_enabled && supported2.features.occlusionQueryPrecise;
 	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
+	LOGF("Vulkan ray tracing extensions: %s\n", ray_query_features ? "true" : "false");
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
 	     graphics.occlusion_queries_enabled ? "true" : "false",
@@ -812,7 +829,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
 	}
 	if (!float8.shaderFloat8) create.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
-	if (!ray_query_enabled) {
+	if (!ray_query_features) {
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
