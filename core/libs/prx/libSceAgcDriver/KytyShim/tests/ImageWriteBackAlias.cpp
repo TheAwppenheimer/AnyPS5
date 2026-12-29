@@ -1182,6 +1182,70 @@ const char* CheckMemoryReusedForLayers(GraphicContext& graphics, uint64_t base) 
 	return failure;
 }
 
+// The game may unmap the DCC codes of an image it still draws to: the image keeps its contents.
+const char* CheckUnmappedColorMetadata(GraphicContext& graphics) {
+	constexpr uint32_t Side = 64;
+	constexpr uint64_t Alignment = 0x10000;
+	constexpr uint64_t Bytes = uint64_t {Side} * Side * sizeof(uint32_t);
+	constexpr uint64_t MetaBytes = 0x1000;
+	constexpr uint64_t MetaMapped = 0x4000;
+	constexpr uint64_t Mapped = 3 * Alignment;
+	void* guest = nullptr;
+	if (sceKernelMapFlexibleMemory(&guest, Mapped, CpuReadWrite, 0) != 0 || guest == nullptr) {
+		return "could not map the image with unmapped metadata";
+	}
+	const auto mapped = reinterpret_cast<uint64_t>(guest);
+	const auto base = (mapped + Alignment - 1) & ~(Alignment - 1);
+	const auto meta = base + Alignment;
+	const std::vector<uint32_t> pixels(Bytes / sizeof(uint32_t), CpuValue);
+	const char* failure = nullptr;
+	if (!Libs::LibKernel::Memory::TryWriteBacking(base, pixels.data(), Bytes)) {
+		failure = "could not write the image with unmapped metadata";
+	} else if (sceKernelMunmap(meta, MetaMapped) != 0) {
+		failure = "could not unmap the color metadata";
+	} else if (uint8_t code = 0; Libs::LibKernel::Memory::TryReadBacking(meta, &code, sizeof(code))) {
+		failure = "the unmapped color metadata can still be read";
+	} else {
+		RenderContext renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& textures = renderer.GetTextureCache();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		ImageInfo info;
+		info.data.address = base;
+		info.pixel_format = vk::Format::eR32Uint;
+		info.guest_format = Prospero::BufferFormat::k32UInt;
+		info.extent = vk::Extent3D {Side, Side, 1};
+		info.pitch = Side;
+		info.bytes_per_block = sizeof(uint32_t);
+		info.UpdateSize();
+		info.metadata.kind = ImageMetadataKind::Dcc;
+		info.metadata.range = GuestRange {meta, MetaBytes};
+		info.metadata.clear_register_valid = true;
+		TextureCache::ImageDesc desc {.info = info};
+		desc.type = TextureCache::BindingType::RenderTarget;
+		desc.view_info.format = info.pixel_format;
+		desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+		const auto id = textures.FindImage(desc);
+		textures.UpdateImage(id);
+		Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, Bytes);
+		const std::array copies {vk::BufferImageCopy {0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1}, {}, info.extent}};
+		textures.GetImage(id).Download(copies, readback.Handle(), 0, Bytes);
+		const auto tick = scheduler.CurrentTick();
+		scheduler.Wait(tick);
+		scheduler.WaitPriorityOperations(tick);
+		readback.Invalidate(0, Bytes);
+		std::vector<uint32_t> actual(pixels.size());
+		std::memcpy(actual.data(), readback.Mapped().data(), Bytes);
+		if (actual != pixels) {
+			failure = "an image lost its contents because its color metadata is not mapped";
+		}
+	}
+	(void)sceKernelMunmap(mapped, Mapped);
+	return failure;
+}
+
 const char* CheckStoredClears(GraphicContext& graphics, uint64_t base) {
 	struct Case {
 		LayerFormat format;
@@ -1300,6 +1364,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 				failure = "could not unmap the depth backing";
 			}
 		}
+	}
+	if (failure == nullptr) {
+		failure = CheckUnmappedColorMetadata(graphics);
 	}
 	if (failure == nullptr) {
 		failure = CheckSharedBackingFill(graphics);
