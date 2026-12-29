@@ -1833,6 +1833,65 @@ bool TextureCache::UploadImageLayers(Image& image) {
 	return true;
 }
 
+// With DCC code 0x10 the clear color is not in a register: it is the first element of the image's own memory.
+constexpr uint8_t DccClearSingle = 0x10;
+
+static GuestRange StoredClearElement(const TextureCache::ImageDesc& desc, uint32_t level, uint32_t slice) {
+	const auto& info = desc.info;
+	const auto  size = info.bytes_per_block;
+	if (info.metadata.kind != ImageMetadataKind::Dcc || info.IsDepth() || info.IsVolume() || info.samples != 1 ||
+	    info.metadata.compression != VideoOutCompression::Uncompressed || !std::has_single_bit(size) || size > 16 ||
+	    level >= info.mip_layout.size()) {
+		return {};
+	}
+	const GuestRange element {info.data.address + slice * info.tiled_slice_stride + info.mip_layout[level].offset, size};
+	return element.address >= info.data.address && element.End() <= info.data.End() ? element : GuestRange {};
+}
+
+[[gnu::noinline]] bool TextureCache::DecodeStoredClear(const ImageDesc& desc, uint8_t code, uint32_t slice,
+                                                       vk::ClearColorValue& clear) {
+	const auto element = code == DccClearSingle ? StoredClearElement(desc, desc.view_info.base_level, slice) : GuestRange {};
+	if (element.size == 0) {
+		return DecodeColorClear(desc, code, clear);
+	}
+	if (m_buffer_cache.IsRegionGpuModified(element.address, element.size)) {
+		return true;
+	}
+	uint64_t words = 0;
+	return (element.size <= sizeof(words) && LibKernel::Memory::TryReadBacking(element.address, &words, element.size) &&
+	        DecodePackedColorClear(desc.view_info.format, words, clear)) ||
+	       DecodeColorClear(desc, code, clear);
+}
+
+[[gnu::noinline]] void TextureCache::ClearToStored(ImageId id, const ImageDesc& desc, uint8_t code, vk::Format format,
+                                                   const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) {
+	const auto element =
+	    code == DccClearSingle ? StoredClearElement(desc, range.baseMipLevel, range.baseArrayLayer) : GuestRange {};
+	if (element.size == 0 || !m_buffer_cache.IsRegionGpuModified(element.address, element.size)) {
+		ClearImage(m_scheduler.Current(), id, format, range, clear);
+		return;
+	}
+	auto&      image = m_slot_images[id];
+	const bool whole = image.info.resources.levels == 1 && image.backing.layers == 1;
+	const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(element.address, element.size, false);
+	TrackImage(id);
+	if (!whole && (image.IsBufferModified() || image.IsCpuDirty())) {
+		InitializeImage(id);
+	}
+	const auto extent = image.info.MipExtent(range.baseMipLevel);
+	auto       texels = m_tiler.RepeatElement({buffer->Handle(), offset, element.size}, static_cast<uint32_t>(element.size),
+	                                          uint64_t {extent.width} * extent.height * element.size);
+	if (const auto transform = image.info.GetColorTransform(); transform != ColorTransform::None) {
+		texels = m_tiler.TransformColor(texels, transform, true);
+	}
+	const vk::BufferImageCopy copy {
+	    .bufferOffset     = texels.offset,
+	    .imageSubresource = {vk::ImageAspectFlagBits::eColor, range.baseMipLevel, range.baseArrayLayer, 1},
+	    .imageExtent      = {extent.width, extent.height, 1}};
+	image.Upload({&copy, 1}, texels.buffer, texels.offset, texels.size);
+	CommitGpuWrite(image);
+}
+
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer) {
 	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
@@ -1968,7 +2027,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			EXIT("TextureCache: failed to read color metadata backing\n");
 		}
 		vk::ClearValue clear {};
-		if (!DecodeColorClear(desc, code, clear.color)) {
+		if (!DecodeStoredClear(desc, code, image_first + slice, clear.color)) {
 			continue;
 		}
 		std::vector<uint8_t> bytes(mip.size);
@@ -1986,10 +2045,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				const auto value = clear.color.float32[0];
 				clear.depthStencil = {value, 0u};
 			}
-			ClearImage(m_scheduler.Current(), id, depth ? image.backing.format : view.format,
-			           {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
-			            view.base_level, view.level_count,
-			            image_first + slice, 1}, clear);
+			ClearToStored(id, desc, code, depth ? image.backing.format : view.format,
+			              {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
+			               view.base_level, view.level_count,
+			               image_first + slice, 1}, clear);
 		}
 		if (desc.type != BindingType::VideoOut && !desc.candidate) {
 			std::fill(bytes.begin(), bytes.end(), uint8_t {0xff});

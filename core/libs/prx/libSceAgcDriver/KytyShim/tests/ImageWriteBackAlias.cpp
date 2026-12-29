@@ -923,6 +923,97 @@ const char* CheckLargerRequestOverInvalidatedWrites(GraphicContext& graphics, ui
 	return nullptr;
 }
 
+// DCC code 0x10 takes the clear color from the image's first element, whether the CPU or the GPU wrote it.
+const char* CheckStoredClearValue(GraphicContext& graphics, uint64_t base, LayerFormat format, uint32_t bytes_per_block,
+                                  uint32_t stored, uint32_t expected, bool gpu_written) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	auto& buffers = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	constexpr uint32_t Side = 64;
+	constexpr uint64_t MetaOffset = 0x10000;
+	constexpr uint64_t MetaBytes = 0x1000;
+	constexpr uint64_t StoredBytes = 256;
+	constexpr uint32_t SingleCodes = 0x10101010u;
+	const uint64_t bytes = uint64_t {Side} * Side * bytes_per_block;
+	const std::vector<uint32_t> old((MetaOffset + MetaBytes) / sizeof(uint32_t), CpuValue);
+	if (!Libs::LibKernel::Memory::TryWriteBacking(base, old.data(), old.size() * sizeof(uint32_t))) {
+		return "could not write the clear backing";
+	}
+	if (gpu_written) {
+		(void)buffers.ObtainBuffer(base, StoredBytes, true, false);
+	}
+	buffers.FillBuffer(base, StoredBytes, stored, false);
+	if (buffers.IsRegionGpuModified(base, StoredBytes) != gpu_written) {
+		return "the stored clear value is not owned by the side that wrote it";
+	}
+	buffers.FillBuffer(base + MetaOffset, MetaBytes, SingleCodes, false);
+
+	ImageInfo info;
+	info.data.address = base;
+	info.pixel_format = format.host;
+	info.guest_format = format.guest;
+	info.extent = vk::Extent3D {Side, Side, 1};
+	info.pitch = Side;
+	info.bytes_per_block = bytes_per_block;
+	info.UpdateSize();
+	info.metadata.kind = ImageMetadataKind::Dcc;
+	info.metadata.range = GuestRange {base + MetaOffset, MetaBytes};
+	info.metadata.clear_register_valid = true;
+	TextureCache::ImageDesc desc {.info = info};
+	desc.type = TextureCache::BindingType::RenderTarget;
+	desc.view_info.format = info.pixel_format;
+	desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+	const auto id = textures.FindImage(desc);
+	Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, bytes);
+	const std::array copies {vk::BufferImageCopy {0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1}, {}, info.extent}};
+	textures.UpdateImage(id);
+	textures.GetImage(id).Download(copies, readback.Handle(), 0, bytes);
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	BufferCacheTestAccess::DiscardGpuWrites(buffers, base, MetaOffset + MetaBytes);
+	(void)buffers.DropFreedRange(base, MetaOffset + MetaBytes, nullptr, nullptr);
+	readback.Invalidate(0, bytes);
+	std::vector<uint32_t> actual(bytes / sizeof(uint32_t));
+	std::memcpy(actual.data(), readback.Mapped().data(), bytes);
+	if (std::ranges::any_of(actual, [&](uint32_t word) { return word != expected; })) {
+		std::fprintf(stderr, "stored clear: format %d gpu %d first %08x middle %08x expected %08x\n",
+		             static_cast<int>(format.host), gpu_written, actual.front(), actual[actual.size() / 2], expected);
+		return "a clear with DCC code 0x10 did not take its color from the image's memory";
+	}
+	return nullptr;
+}
+
+const char* CheckStoredClears(GraphicContext& graphics, uint64_t base) {
+	struct Case {
+		LayerFormat format;
+		uint32_t    bytes_per_block;
+		uint32_t    stored;
+		uint32_t    expected;
+	};
+	constexpr std::array Cases {
+	    Case {{vk::Format::eR16G16Sfloat, Prospero::BufferFormat::k16_16Float}, 4, 0x7c00bc00u, 0x7c00bc00u},
+	    Case {{vk::Format::eR8Unorm, Prospero::BufferFormat::k8UNorm}, 1, 0x112233ffu, 0xffffffffu},
+	    Case {{vk::Format::eR16Sfloat, Prospero::BufferFormat::k16Float}, 2, 0x11223c00u, 0x3c003c00u},
+	    Case {{vk::Format::eR16G16B16A16Sfloat, Prospero::BufferFormat::k16_16_16_16Float}, 8, 0x3c004000u, 0x3c004000u}};
+	for (const auto& entry: Cases) {
+		for (const bool gpu_written: {false, true}) {
+			if (const auto* failure = CheckStoredClearValue(graphics, base, entry.format, entry.bytes_per_block, entry.stored,
+			                                                entry.expected, gpu_written)) {
+				return failure;
+			}
+		}
+	}
+	// The marker the game uses for "nothing drawn here" is a NaN: its bits have to survive the copy on the GPU.
+	return CheckStoredClearValue(graphics, base, {vk::Format::eR16G16Sfloat, Prospero::BufferFormat::k16_16Float}, 4, 0x7e007e00u,
+	                             0x7e007e00u, true);
+}
+
 }
 
 extern "C" int RunKytyImageWriteBackAliasTest() {
@@ -1000,6 +1091,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 		} else {
 			const auto depth_address = reinterpret_cast<uint64_t>(depth_guest);
 			failure = CheckFilledMetaClearReachesBind(graphics, depth_address);
+			if (failure == nullptr) {
+				failure = CheckStoredClears(graphics, (depth_address + 0xffff) & ~uint64_t {0xffff});
+			}
 			if (sceKernelMunmap(depth_address, DepthGuestBytes) != 0 && failure == nullptr) {
 				failure = "could not unmap the depth backing";
 			}

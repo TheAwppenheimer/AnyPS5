@@ -1,0 +1,30 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Element { uint data[]; } element;
+layout(set = 0, binding = 1, std430) writeonly buffer Texels { uint data[]; } texels;
+
+layout(push_constant, std430) uniform Repeat {
+	uint element_base;
+	uint texels_base;
+	uint element_bytes;
+	uint words;
+	uint groups_per_row;
+} params;
+
+void main() {
+	const uint word = (gl_WorkGroupID.y * params.groups_per_row + gl_WorkGroupID.x) * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+	if (word >= params.words) {
+		return;
+	}
+	const uint first = params.element_base >> 2u;
+	uint       value;
+	if (params.element_bytes >= 4u) {
+		value = element.data[first + word % (params.element_bytes >> 2u)];
+	} else {
+		value = element.data[first] >> ((params.element_base & 3u) * 8u);
+		value = params.element_bytes == 1u ? (value & 0xffu) * 0x01010101u : (value & 0xffffu) * 0x00010001u;
+	}
+	texels.data[(params.texels_base >> 2u) + word] = value;
+}

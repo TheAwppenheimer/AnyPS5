@@ -410,6 +410,11 @@ private:
 	                                                ImageId cached) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source) KYTY_REQUIRES(m_lock);
 	void                        RefreshImage(ImageId id);
+	[[nodiscard]] bool          DecodeStoredClear(const ImageDesc& desc, uint8_t code, uint32_t slice,
+	                                              vk::ClearColorValue& clear);
+	void                        ClearToStored(ImageId id, const ImageDesc& desc, uint8_t code, vk::Format format,
+	                                          const vk::ImageSubresourceRange& range, const vk::ClearValue& clear)
+	    KYTY_REQUIRES(m_lock);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
