@@ -60,6 +60,16 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
             PASS_REGULAR_EXPRESSION "kyty_shim_pm4_write_data: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
+add_test_executable(kyty_shim_queue_interrupt_tests ${CMAKE_CURRENT_SOURCE_DIR}/QueueInterrupt.cpp)
+configure_host_test_executable(kyty_shim_queue_interrupt_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_queue_interrupt_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_queue_interrupt_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_queue_interrupt COMMAND kyty_shim_queue_interrupt_tests)
+set_tests_properties(kyty_shim_queue_interrupt PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_queue_interrupt: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+
 add_test_executable(kyty_shim_half_profile_tests ${CMAKE_CURRENT_SOURCE_DIR}/HalfProfile.cpp)
 configure_host_test_executable(kyty_shim_half_profile_tests)
 if(MINGW)

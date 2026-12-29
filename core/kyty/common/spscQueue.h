@@ -313,7 +313,9 @@ private:
 		}
 		m_consumer_sleeping.store(false, std::memory_order_relaxed);
 		if (!available) {
-			m_interrupted.store(false, std::memory_order_relaxed);
+			// A plain store may become visible after the caller has looked for its work, and then erase the flag of an
+			// Interrupt() in between: the consumer would sleep with that work waiting.
+			(void)m_interrupted.exchange(false, std::memory_order_seq_cst);
 		}
 		return available;
 	}
