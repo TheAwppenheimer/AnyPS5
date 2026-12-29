@@ -195,7 +195,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
             PASS_REGULAR_EXPRESSION "kyty_shim_signal_safety: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
-if(NOT ANYPS5_KYTY_DLL)
+if(NOT ANYPS5_KYTY_DLL AND NOT WIN32)
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/WriteFaultTracking.cpp)
     if(WIN32)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/WriteFaultTracking.cpp
