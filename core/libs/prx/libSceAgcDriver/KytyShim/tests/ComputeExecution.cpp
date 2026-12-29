@@ -307,6 +307,8 @@ struct Dispatch {
 	std::vector<uint32_t>*             spirv = nullptr;
 	Recompiler::IR::ResourceSpecialization* specialization = nullptr;
 	bool*                              lane_local = nullptr;
+	bool                               flatten_waterfalls = true;
+	Recompiler::IR::WaterfallReport*   waterfalls = nullptr;
 };
 
 constexpr uint64_t PagedBase = 4u * BufferCache::CACHING_PAGESIZE;
@@ -337,6 +339,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 	options.dump_ir               = false;
 	options.user_data             = dispatch.user_data;
 	options.input_info.compute    = &compute;
+	options.flatten_waterfalls    = dispatch.flatten_waterfalls;
 	const auto source             = Recompiler::PrepareShaderSource(dispatch.code, options);
 	auto       translated         = Recompiler::TranslateProgram(source.decoded, options);
 	const bool lane_local         = translated.program.lane_local;
@@ -356,6 +359,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
 	RequireValid(compiled.spirv, what);
 	if (dispatch.spirv != nullptr) *dispatch.spirv = compiled.spirv;
+	if (dispatch.waterfalls != nullptr) *dispatch.waterfalls = compiled.waterfalls;
 	if (dispatch.specialization != nullptr) *dispatch.specialization = specialization;
 	const auto info = std::move(compiled.program).TakeCompiledInfo();
 	const auto subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
@@ -1308,6 +1312,131 @@ void StoresReachTheOtherHalf(const Gpu& gpu, uint32_t threads, bool from_input) 
 	Check(lane_local == from_input, name + ": the program is " + (lane_local ? "" : "not ") + "lane-local");
 }
 
+constexpr uint32_t WaterfallThreads = 128u;
+alignas(256) std::array<uint32_t, 128> g_waterfall_code {};
+alignas(256) std::array<uint32_t, WaterfallThreads> g_waterfall_input {};
+alignas(256) std::array<uint32_t, 2u * WaterfallThreads> g_waterfall_output {};
+
+enum class Rounds { Free, CountedByLanes, SummedInScalar };
+
+uint32_t Barriers(std::span<const uint32_t> spirv) {
+	constexpr uint32_t OpControlBarrier = 224u;
+	uint32_t           barriers         = 0;
+	for (size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+		if ((spirv[at] & 0xffffu) == OpControlBarrier) ++barriers;
+	}
+	return barriers;
+}
+
+// A loop with one round per key: it reads the key of the first lane that is left and works for all lanes with this key.
+// The work has a loop that every lane leaves after its own count, a branch on the key and a branch for some of the lanes.
+// With other uses of the rounds, a lane that runs the work once would get another result, so the loop has to stay.
+void WaterfallLoop(const Gpu& gpu, uint32_t threads, Rounds rounds) {
+	const std::string name = "waterfall loop (" + std::to_string(threads) + " threads, " +
+	                         (rounds == Rounds::Free ? "rounds not used)" : rounds == Rounds::CountedByLanes ? "rounds counted)" : "keys summed)");
+	size_t     at     = 0;
+	const auto emit   = [&](std::initializer_list<uint32_t> words) { for (const auto word: words) g_waterfall_code[at++] = word; };
+	const auto branch = [&](uint32_t op) { emit({op}); return at; };
+	const auto land   = [&](size_t from, size_t to) { g_waterfall_code[from - 1u] |= (to - from) & 0xffffu; };
+	emit({0xe0302000u, 0x80000100u, 0xbf8c3f70u,        // v1 = input[v0]
+	      0x36040287u,                                  // v2 = v1 & 7, the key
+	      0xd5480003u, 0x02151101u,                     // v3 = (v1 >> 8) & 31
+	      0x360802ffu, 0x00000080u, 0x7d8a0880u,        // vcc = (v1 & 0x80) != 0
+	      0x7e0a02ffu, 0x00001111u, 0x7e0c02ffu, 0x00002222u, // v5 = 0x1111, v6 = 0x2222
+	      0xbe940380u, 0x7e120280u,                     // s20 = 0, v9 = 0
+	      0xbe88246au});                                // s_and_saveexec_b64 s[8:9], vcc
+	const auto none = branch(0xbf880000u);              // s_cbranch_execz
+	emit({0xbe8e047eu});                                // s[14:15] = exec
+	const auto loop = at;
+	emit({0xbeea140eu,                                  // vcc_lo = ff1 s[14:15]
+	      0xd760006au, 0x0000d502u,                     // vcc_lo = v_readlane v2, vcc_lo
+	      0xd4c20018u, 0x0002046au,                     // s[24:25] = vcc_lo == v2
+	      0xbe9a2418u});                                // s_and_saveexec_b64 s[26:27], s[24:25]
+	const auto skip = branch(0xbf880000u);
+	emit({0x936bff6au, 0x00000064u, 0x7e0a026bu,        // v5 = vcc_lo * 100
+	      0x4a0e066au, 0xe0302000u, 0x80000707u, 0xbf8c3f70u, // v7 = input[vcc_lo + v3]
+	      0x3a0a0f05u,                                  // v5 ^= v7
+	      0x7e0c0280u, 0xbe9c047eu});                   // v6 = 0, s[28:29] = exec
+	if (rounds == Rounds::SummedInScalar) emit({0x80146a14u}); // s20 += vcc_lo
+	const auto search = at;
+	emit({0x7da20706u});                                // v_cmpx_lt_u32 v6, v3
+	const auto found = branch(0xbf880000u);
+	emit({0x4a0c0c82u, 0x4a0a0a6au});                   // v6 += 2, v5 += vcc_lo
+	land(branch(0xbf820000u), search);
+	land(found, at);
+	emit({0xbefe041cu, 0xbf0d806au});                   // exec = s[28:29], scc = vcc_lo & 1
+	const auto even = branch(0xbf840000u);              // s_cbranch_scc0
+	emit({0x4a0a0affu, 0x00001000u});                   // v5 += 0x1000
+	land(even, at);
+	emit({0x7d82068fu, 0xbe9c246au});                   // vcc = v3 > 15, s_and_saveexec_b64 s[28:29], vcc
+	const auto few = branch(0xbf880000u);
+	emit({0x4a0c0cffu, 0x00000100u});                   // v6 += 0x100
+	land(few, at);
+	land(skip, at);
+	emit({0x8a8e180eu, 0xbefe041au});                   // s[14:15] &= ~s[24:25], exec = s[26:27]
+	if (rounds == Rounds::CountedByLanes) emit({0x4a121281u}); // v9 += 1
+	land(branch(0xbf850000u), loop);                    // s_cbranch_scc1
+	land(none, at);
+	emit({0xbefe04c1u, 0x4a0a0a14u, 0x4a0a0b09u,        // exec = -1, v5 += s20, v5 += v9
+	      0x34100081u, 0xe0702000u, 0x80010508u,        // output[2 * v0] = v5
+	      0x4a101081u, 0xe0702000u, 0x80010608u,        // output[2 * v0 + 1] = v6
+	      0xbf810000u});
+
+	uint32_t state = 0x2545f491u;
+	for (auto& word: g_waterfall_input) {
+		state = state * 1664525u + 1013904223u;
+		word  = state >> 7u;
+	}
+	for (const bool flatten: {false, true}) {
+		g_waterfall_output.fill(0xdeadbeefu);
+		std::vector<uint32_t>           spirv;
+		Recompiler::IR::WaterfallReport report;
+		Dispatch                        dispatch;
+		dispatch.name               = name.c_str();
+		dispatch.code               = std::span(g_waterfall_code).first(at);
+		dispatch.threads            = threads;
+		dispatch.spirv              = &spirv;
+		dispatch.flatten_waterfalls = flatten;
+		dispatch.waterfalls         = &report;
+		dispatch.user_data          = TwoBuffers(BufferDescriptor(g_waterfall_input.data(), g_waterfall_input.size(), 4u, StrideWord3),
+		                                         BufferDescriptor(g_waterfall_output.data(), g_waterfall_output.size(), 4u, StrideWord3));
+		if (!Run(gpu, dispatch)) return;
+		const bool once = flatten && rounds == Rounds::Free && threads == WaveSize;
+		Check(report.found == (flatten ? 1u : 0u), name + ": the loop was not recognized");
+		Check(report.flattened == (once ? 1u : 0u), name + ": the rounds were " + (once ? "kept" : "dropped") +
+		      (report.refusals.empty() ? "" : std::string(": ") + report.refusals.front().second));
+		// The vote before the loop needs one
+		if (once) Check(Barriers(spirv) <= 1u, name + ": " + std::to_string(Barriers(spirv)) + " barriers are left");
+		for (uint32_t wave = 0; wave < threads / WaveSize; ++wave) {
+			uint32_t keys = 0;
+			for (uint32_t lane = 0; lane < WaveSize; ++lane) {
+				const auto word = g_waterfall_input[wave * WaveSize + lane];
+				if ((word & 0x80u) != 0u) keys |= 1u << (word & 7u);
+			}
+			uint32_t sum = 0;
+			for (uint32_t key = 0; key < 8u; ++key) sum += (keys >> key & 1u) * key;
+			for (uint32_t lane = 0; lane < WaveSize; ++lane) {
+				const auto tid   = wave * WaveSize + lane;
+				const auto word  = g_waterfall_input[tid];
+				const auto key   = word & 7u;
+				const auto limit = (word >> 8u) & 31u;
+				uint32_t   mixed = 0x1111u, count = 0x2222u;
+				if ((word & 0x80u) != 0u) {
+					mixed = key * 100u ^ g_waterfall_input[key + limit];
+					for (count = 0; count < limit; count += 2u) mixed += key;
+					if ((key & 1u) != 0u) mixed += 0x1000u;
+					if (limit > 15u) count += 0x100u;
+					if (rounds == Rounds::CountedByLanes) mixed += std::popcount(keys);
+				}
+				if (rounds == Rounds::SummedInScalar) mixed += sum;
+				const auto where = name + (flatten ? " flattened" : "") + ", thread " + std::to_string(tid);
+				Check(g_waterfall_output[2u * tid] == mixed, where + ": " + Hex(g_waterfall_output[2u * tid]) + " instead of " + Hex(mixed));
+				Check(g_waterfall_output[2u * tid + 1u] == count, where + ": count " + Hex(g_waterfall_output[2u * tid + 1u]) + " instead of " + Hex(count));
+			}
+		}
+	}
+}
+
 int main(int argc, char** argv) {
 	const char* why = nullptr;
 	auto        gpu = OpenGpu(why);
@@ -1334,6 +1463,9 @@ int main(int argc, char** argv) {
 		}
 		for (const bool half: {false, true}) {
 			for (const bool mixed: {false, true}) LoadsFromTable(*gpu, half, mixed);
+		}
+		for (const uint32_t threads: {WaveSize, WaterfallThreads}) {
+			for (const auto rounds: {Rounds::Free, Rounds::CountedByLanes, Rounds::SummedInScalar}) WaterfallLoop(*gpu, threads, rounds);
 		}
 	}
 	const auto name = gpu->name;

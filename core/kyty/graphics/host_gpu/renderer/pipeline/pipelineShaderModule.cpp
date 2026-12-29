@@ -114,11 +114,15 @@ void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t
 	options.rt_oracle          = native ? Config::RayTracingOracle() : 0u;
 	options.rt_emulation       = Config::RayTracingEmulation();
 	options.wave_lane_pairs    = lane_pairs;
+	options.flatten_waterfalls = WaterfallLoopsRunOnce();
 }
 
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native) {
 	if (!Config::RayTracingEmulation()) {
 		key.push_back(0x5254454du);
+	}
+	if (stage == ShaderType::Compute && !WaterfallLoopsRunOnce()) {
+		key.push_back(0x57465244u);
 	}
 	if (native && stage == ShaderType::Pixel && RayTracing::NativeTraversals() && Config::RayTracingOracle() != 0) {
 		key.push_back(0x52544f00u | Config::RayTracingOracle());

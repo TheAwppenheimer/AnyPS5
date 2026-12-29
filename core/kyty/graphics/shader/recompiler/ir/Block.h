@@ -31,6 +31,7 @@ public:
 	iterator PrependNewInst(iterator insertion_point, ValueOpcode opcode,
 	                        std::initializer_list<Value> args = {}, uint64_t flags = 0);
 	void     AddBranch(Block* block);
+	void     RemoveBranch(Block* block);
 
 	[[nodiscard]] InstructionList&        Instructions();
 	[[nodiscard]] const InstructionList&  Instructions() const;

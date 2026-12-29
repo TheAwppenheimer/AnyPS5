@@ -36,6 +36,7 @@ On by default unless the row says otherwise.
 | `KYTY_PIPELINES_AT_START` | `all` or a number; default `4000` on cards with less than 14 GiB, else `all` | How many of the pipelines known from earlier sessions are created at the start, the last used ones first. The others are created when the game first uses them, so they take no video memory until then |
 | `KYTY_MEMORY_POOLS` | `0`, `1` (default) | Buffers and images share blocks of video memory also when the card is over its memory budget. `0`: each one made over the budget gets memory of its own, which wastes part of it |
 | `KYTY_SPARSE_PAGE_TABLE` | `0`, `1` (default) | The table that translates game addresses for shaders only takes video memory for the parts in use. `0`: all 768 MiB of it |
+| `KYTY_WATERFALL_LOOPS` | `0`, `1` (default) | `1`: a compute shader's loop that runs once per value of a register (so that a scalar instruction can use the value) runs once, every lane with its own value, where the result is proven the same. `0`: one round per value as on the console |
 | `KYTY_SHADER_CACHE` | `0`, `1` (default) | Keep recompiled shaders on disk and warm them up at the next start (Release builds). `0` translates them again at each start. A nonempty `ANYPS5_NO_SHADER_CACHE` value other than `0` forces the store off. |
 | `ANYPS5_KYTY_PRESTART` | `0`, `1` (default) | `0` starts the Kyty GPU after the window exists instead of during its creation |
 

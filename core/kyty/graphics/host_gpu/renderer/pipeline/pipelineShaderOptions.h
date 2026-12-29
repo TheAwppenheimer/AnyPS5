@@ -10,6 +10,7 @@ namespace Libs::Graphics {
 
 bool LdsLaneSyncEnabled();
 bool F32ProductNoContractionEnabled();
+bool WaterfallLoopsRunOnce();
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native);
 
 template <typename InputInfo>

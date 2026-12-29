@@ -318,6 +318,10 @@ void AddConditions(Value condition, std::vector<const Inst*>& conditions) {
 
 }
 
+bool ComputesPerLane(ValueOpcode op) {
+	return IsLaneLocal(op);
+}
+
 uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 	std::unordered_map<const Inst*, Demand> demands;
 	const auto meet = [&](Value value, const std::vector<const Inst*>& conditions) {

@@ -461,6 +461,16 @@ bool F32ProductNoContractionEnabled() {
 }
 
 std::filesystem::path ShaderStorePath() {
+bool WaterfallLoopsRunOnce() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_WATERFALL_LOOPS");
+		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
+		Log::WriteToConsoleAndLog(on ? "waterfall loops: run once\n" : "waterfall loops: one round per value\n");
+		return on;
+	}();
+	return enabled;
+}
+
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
 	    Config::GraphicsDebugDumpEnabled()) {
 		return {};

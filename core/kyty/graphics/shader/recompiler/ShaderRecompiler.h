@@ -6,6 +6,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/WaterfallLoops.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
 #include "graphics/shader/shader.h"
@@ -37,6 +38,7 @@ struct CompileOptions {
 	ShaderStageInputInfo        input_info;
 	bool                        plain_mip_stats_variant    = false;
 	bool                        wave_lane_pairs            = false;
+	bool                        flatten_waterfalls         = true;
 };
 
 struct TranslateResult {
@@ -56,6 +58,7 @@ struct CompileResult {
 	IR::Program            program;
 	std::vector<IR::NativeTraversals> oracle_sources;
 	std::vector<IR::OracleImprovement> oracle_improvements;
+	IR::WaterfallReport    waterfalls;
 };
 
 struct ShaderSource {

@@ -25,6 +25,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
+#include "graphics/shader/recompiler/ir/passes/WaterfallLoops.h"
 
 #include <algorithm>
 #include <array>
@@ -888,6 +889,22 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		IR::EliminateDeadCode(ir.blocks);
 	}
 
+	IR::WaterfallLoops  waterfalls;
+	IR::WaterfallReport waterfall_report;
+	if (ir.stage == ShaderType::Compute && options.flatten_waterfalls) {
+		waterfalls       = IR::WaterfallLoops::Find(ir);
+		waterfall_report = waterfalls.Report();
+		for (const auto& [block, reason]: waterfall_report.refusals) {
+			LOGF("ShaderRecompiler %s waterfall loop: hash=0x%016" PRIx64 " the loop at block %u keeps its rounds: %s\n", stage,
+			     ir.shader_hash, block, reason);
+		}
+		const auto* group = options.input_info.compute;
+		if (ir.wave_size == 32u || ir.lane_local || (group != nullptr && group->host_subgroup_size == 64u)) {
+			waterfall_report.flattened = waterfalls.Accepted();
+			waterfalls.Flatten(ir);
+		}
+	}
+
 	std::vector<IR::Block*> bounded_walks;
 	if (!options.rt_emulation) {
 		auto bounds = IR::BoundEmptyWalks(ir, EmptyWalkIterations, EmptyWalkNativeIterations);
@@ -948,7 +965,24 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			     ir.shader_hash,
 			     std::max(group->threads_num[0], 1u) * std::max(group->threads_num[1], 1u) *
 			         std::max(group->threads_num[2], 1u));
+			if (const auto accepted = waterfalls.Accepted(); accepted != 0) {
+				waterfalls.Flatten(ir);
+				Spirv::SplitHints flat_hints;
+				auto flat = Spirv::EmitProgram(ir, wide_input, push_data_start_dword, *options.profile, options.emit_debug_info,
+				                               true, options.ray_stats, &flat_hints);
+				if (Spirv::SplitWaveAcrossSubgroups(flat, refusal, &flat_hints)) {
+					spirv                      = std::move(flat);
+					waterfall_report.flattened = accepted;
+				} else {
+					LOGF("ShaderRecompiler %s waterfall loops: hash=0x%016" PRIx64 " keep their rounds: %s\n", stage,
+					     ir.shader_hash, refusal.c_str());
+				}
+			}
 		}
+	}
+	if (waterfall_report.flattened != 0) {
+		LOGF("ShaderRecompiler %s waterfall loops: hash=0x%016" PRIx64 " %u of %u run once\n", stage, ir.shader_hash,
+		     waterfall_report.flattened, waterfall_report.found);
 	}
 	if (spirv.empty()) {
 		spirv = Spirv::EmitProgram(ir, options.input_info, push_data_start_dword, *options.profile,
@@ -967,6 +1001,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		                       options.emit_debug_info, false, options.ray_stats);
 	}
 	result.spirv          = std::move(spirv);
+	result.waterfalls     = std::move(waterfall_report);
 	result.program        = std::move(ir);
 	result.oracle_sources      = std::move(translated.oracle_sources);
 	result.oracle_improvements = std::move(translated.oracle_improvements);
