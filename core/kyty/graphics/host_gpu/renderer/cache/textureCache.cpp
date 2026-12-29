@@ -1727,6 +1727,13 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
 		cached.StateChanged();
 		m_slot_images[merged_id].StateChanged();
+		// Fewer levels but more layers: neither image is a part of the other, the memory is used again for another one
+		if (requested.resources.levels < cached.info.resources.levels) {
+			if (safe_to_delete) {
+				FreeImage(cached_id);
+			}
+			return {merged_id};
+		}
 		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(mip),
 		             static_cast<uint32_t>(layer));
 		FreeImage(cached_id);

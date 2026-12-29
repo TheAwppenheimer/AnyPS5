@@ -1115,6 +1115,73 @@ const char* CheckMapRefreshesImage(GraphicContext& graphics, uint64_t base) {
 	return failure;
 }
 
+// The memory of a mip chain is used again for an array of the same size. Neither image is a part of the other, and the game
+// may go back and forth between them.
+const char* CheckMemoryReusedForLayers(GraphicContext& graphics, uint64_t base) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	auto& buffers = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	constexpr uint32_t Side = 128;
+	const auto describe = [&](ImageSubresources resources) {
+		ImageInfo info;
+		info.data.address = base;
+		info.pixel_format = vk::Format::eR32Uint;
+		info.guest_format = Prospero::BufferFormat::k32UInt;
+		info.tile_mode = Prospero::TileMode::kRenderTarget;
+		info.extent = vk::Extent3D {Side, Side, 1};
+		info.pitch = Side;
+		info.bytes_per_block = sizeof(uint32_t);
+		info.resources = resources;
+		info.UpdateSize();
+		return info;
+	};
+	const auto chain = describe({6, 1});
+	const auto array = describe({1, 3});
+	if (array.data.size <= chain.data.size || array.BlockExtent() != chain.BlockExtent()) {
+		return "the array does not outgrow the mip chain, so the check below proves nothing";
+	}
+	const auto find = [&](const ImageInfo& info) {
+		TextureCache::ImageDesc desc {.info = info};
+		desc.type = TextureCache::BindingType::RenderTarget;
+		desc.view_info.format = info.pixel_format;
+		desc.view_info.type = info.resources.layers > 1 ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D;
+		desc.view_info.layer_count = info.resources.layers;
+		desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+		const auto id = textures.FindImage(desc);
+		textures.UpdateImage(id);
+		return id;
+	};
+	const auto fill = [&](ImageId id, uint32_t value) {
+		auto& image = textures.GetImage(id);
+		const auto native = scheduler.Current().Handle();
+		image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, native);
+		const vk::ClearColorValue clear {.uint32 = {std::array<uint32_t, 4> {value, 0, 0, 0}}};
+		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, image.info.resources.levels, 0,
+		                                       image.info.resources.layers};
+		native.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear, 1, &range);
+		textures.MarkGpuWritten(id);
+	};
+	const auto chain_id = find(chain);
+	fill(chain_id, ImageValue);
+	const auto array_id = find(array);
+	fill(array_id, CopyValue);
+	const char* failure = nullptr;
+	if (array_id == chain_id || textures.GetImage(array_id).info.resources != array.resources) {
+		failure = "an array over the memory of a mip chain did not get an image of its own";
+	} else if (find(chain) != chain_id || find(array) != array_id) {
+		failure = "a mip chain and an array in the same memory did not keep their images";
+	}
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	(void)buffers.DropFreedRange(base, array.data.size, nullptr, nullptr);
+	return failure;
+}
+
 const char* CheckStoredClears(GraphicContext& graphics, uint64_t base) {
 	struct Case {
 		LayerFormat format;
@@ -1225,6 +1292,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 			}
 			if (failure == nullptr) {
 				failure = CheckMapRefreshesImage(graphics, (depth_address + 0xffff) & ~uint64_t {0xffff});
+			}
+			if (failure == nullptr) {
+				failure = CheckMemoryReusedForLayers(graphics, (depth_address + 0xffff) & ~uint64_t {0xffff});
 			}
 			if (sceKernelMunmap(depth_address, DepthGuestBytes) != 0 && failure == nullptr) {
 				failure = "could not unmap the depth backing";
