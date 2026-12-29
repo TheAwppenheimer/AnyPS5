@@ -43,6 +43,10 @@ public:
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address, uint64_t size,
 	       vk::Buffer imported, vk::DeviceAddress device_address);
+	struct WithoutMemory {};
+	// For SparseTable, which gives parts of the buffer memory when they are needed.
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, WithoutMemory, vk::BufferUsageFlags flags,
+	       uint64_t size);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 

@@ -29,6 +29,7 @@ struct GraphicContext {
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
+	bool                               memory_priority_enabled               = false;
 	bool                               host_import_enabled                   = false;
 	uint64_t                           host_import_alignment                 = 0;
 	bool                               compute_subgroup_size_control_enabled = false;
@@ -74,6 +75,8 @@ struct GraphicContext {
 	vk::Queue                          queue        = nullptr;
 	vk::Queue                          readback_queue  = nullptr;
 	uint32_t                           readback_family = static_cast<uint32_t>(-1);
+	bool                               sparse_binding_enabled = false; // readback_family has a second queue for sparse_queue
+	vk::Queue                          sparse_queue           = nullptr; // only for the memory of SparseTable
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -141,6 +144,11 @@ struct GraphicContext {
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// KYTY_MEMORY_POOLS=0 leaves the placement to VMA's default pools, without priorities.
+	[[nodiscard]] static bool MemoryPoolsWanted();
+	// Card memory for a buffer, from the shared blocks for buffers or as an allocation of its own.
+	[[nodiscard]] vk::Result CreateDeviceBuffer(const vk::BufferCreateInfo& info, VkBuffer& buffer,
+	                                            VmaAllocation& allocation);
 	void                   DeleteImage(VulkanImage& image);
 	void                   TrimRecycledImages();
 	[[nodiscard]] size_t   RecycledImageCount() const;
@@ -150,9 +158,16 @@ struct GraphicContext {
 
 private:
 	friend struct VramBudgetTestAccess;
+	enum class MemoryClass : uint8_t { Textures, Targets, Buffers };
+	[[nodiscard]] vk::Result PlaceOnCard(const vk::MemoryRequirements2& requirements, MemoryClass memory_class,
+	                                     VkBuffer buffer, VkImage image, VmaAllocation& allocation);
+	[[nodiscard]] vk::Result CreateDeviceImage(const vk::ImageCreateInfo& info, VkImage& image,
+	                                           VmaAllocation& allocation);
 	bool     m_memory_override_enabled = false;
 	uint64_t m_memory_budget_override  = 0;
 	uint64_t m_memory_usage_override   = 0;
+	std::mutex                                                m_memory_pools_mutex;
+	std::map<std::pair<uint32_t, MemoryClass>, VmaPool>       m_memory_pools;
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;

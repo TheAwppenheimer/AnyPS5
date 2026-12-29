@@ -42,6 +42,8 @@ enum class HackMark : uint32_t {
 };
 
 class BufferCache {
+class SparseTable;
+
 public:
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
@@ -433,6 +435,7 @@ private:
 	struct DirtyPageMask {
 		uint64_t                 page = UINT64_MAX;
 		std::array<uint64_t, 64> bits {};
+	std::unique_ptr<SparseTable>                      m_bda_pagetable_memory; // null when the table has memory for all of it
 	};
 	std::array<DirtyPageMask, 128> m_dirty_masks {};
 	void NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirty);

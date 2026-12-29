@@ -85,11 +85,18 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
+	allocation_info.priority = 1.0f;
+
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	auto              result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	auto              result        = usage == MemoryUsage::DeviceLocal
+	                                      ? graphics.CreateDeviceBuffer(buffer_info, native_buffer, m_allocation)
+	                                      : vk::Result::eErrorFeatureNotPresent;
+	if (result != vk::Result::eSuccess) {
+		result = static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+		    &native_buffer, &m_allocation, &allocation_result));
+	}
 	if (result == vk::Result::eErrorOutOfDeviceMemory) {
 		LOGF("Buffer allocation ran out of device memory with budget enforcement: size=%" PRIu64
 		     ", memory_usage=%u; retrying without the budget limit\n",
@@ -132,6 +139,25 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal), m_cpu_address(cpu_address),
       m_device_address(device_address), m_buffer(imported), m_size(size), m_coherent(true), m_in_place(true) {
 	EXIT_IF(imported == nullptr || size == 0 || device_address == 0);
+}
+
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, WithoutMemory, vk::BufferUsageFlags flags,
+               uint64_t size)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal), m_size(size) {
+	vk::BufferCreateInfo buffer_info {};
+	buffer_info.flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+	buffer_info.size  = size;
+	buffer_info.usage = flags;
+	const std::array<uint32_t, 2> families {graphics.queue_family, graphics.readback_family};
+	if (graphics.readback_family != static_cast<uint32_t>(-1)) {
+		buffer_info.sharingMode           = vk::SharingMode::eConcurrent;
+		buffer_info.queueFamilyIndexCount = 2;
+		buffer_info.pQueueFamilyIndices   = families.data();
+	}
+	const auto result = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
+	if (result != vk::Result::eSuccess) {
+		EXIT("Sparse buffer creation failed: %s, size=%" PRIu64 "\n", vk::to_string(result).c_str(), size);
+	}
 }
 
 Buffer::~Buffer() {

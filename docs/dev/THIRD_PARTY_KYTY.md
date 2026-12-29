@@ -243,6 +243,8 @@ The table draws are GPU-driven draws of a shader pair's table programs.
 | `KYTY_EARLY_FLIP` | `0` or `1`, empty counts as unset, else stops | on | Completes a guest flip once its command buffer is submitted, on a thread of its own; `0` is KytyPS5's behaviour. See [below](#details) | perf | all | `499dfc3f39` |
 | `KYTY_LABELS_AFTER_DUMPS` | `0` or `1`, empty counts as unset, else stops | on | A deferred `RELEASE_MEM` label waits for the newest pending occlusion dump instead of its own command buffer; `0` is KytyPS5's behaviour. See [below](#details) | perf | all | `ef88cc3285` |
 | `KYTY_LABELS_AROUND_GPU_WRITES` | `0` or `1`, empty counts as unset, else stops | on | A `RELEASE_MEM` label that arrives while other labels are deferred, on a page the GPU wrote elsewhere but none of whose own bytes it wrote, is deferred behind them instead of draining the GPU; `0` drains. See [below](#details) | perf | all | AnyKyty |
+| `KYTY_MEMORY_POOLS` | `0` is off | on | Images and device-local buffers are placed in pools with blocks of 16 or 32 MiB; `0` uses VMA's default pools, where every allocation made over the memory budget gets memory of its own, rounded up to a page of the card | perf | all | AnyKyty |
+| `KYTY_SPARSE_PAGE_TABLE` | `0` is off | on, where a queue can bind sparse memory | The page table that shaders translate guest addresses with is a sparse buffer, and only blocks with an entry get video memory; `0` allocates its 768 MiB whole | perf | all | AnyKyty |
 
 ### Pipelines and shader store
 

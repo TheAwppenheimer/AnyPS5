@@ -20,8 +20,10 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -141,6 +143,16 @@ void DestroyRecycledImages(VmaAllocator allocator) {
 	g_recycled_bytes = 0;
 }
 
+constexpr uint64_t MiB = 1024ull * 1024;
+
+}
+
+bool GraphicContext::MemoryPoolsWanted() {
+	static const bool wanted = [] {
+		const char* value = std::getenv("KYTY_MEMORY_POOLS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return wanted;
 }
 
 bool GraphicContext::CreateAllocator() {
@@ -162,6 +174,9 @@ bool GraphicContext::CreateAllocator() {
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
+	if (memory_priority_enabled) {
+		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+	}
 	info.preferredLargeHeapBlockSize = 64ull * 1024 * 1024;
 
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
@@ -177,6 +192,10 @@ void GraphicContext::DestroyAllocator() {
 		return;
 	}
 	DestroyRecycledImages(allocator);
+	for (const auto& [key, pool]: m_memory_pools) {
+		vmaDestroyPool(allocator, pool);
+	}
+	m_memory_pools.clear();
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -273,6 +292,118 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
+// Shared blocks have a fixed size, so VMA adds one whether or not the process is over its budget. In its default pools every allocation
+// made over budget gets memory of its own, thousands for the small images of an open world, each rounded up to a page of the card.
+vk::Result GraphicContext::PlaceOnCard(const vk::MemoryRequirements2& requirements, MemoryClass memory_class,
+                                       VkBuffer buffer, VkImage image, VmaAllocation& allocation) {
+	struct Rule {
+		float    priority;
+		uint64_t block;
+		uint64_t own_from;       // from this size on an allocation of its own, which the system moves on its own
+		uint64_t own_if_better;  // the same when the driver prefers it, as for compressed targets
+	};
+	static constexpr std::array<Rule, 3> Rules {{
+	    {.priority = 0.4f, .block = 32 * MiB, .own_from = 12 * MiB, .own_if_better = 12 * MiB},
+	    {.priority = 0.9f, .block = 16 * MiB, .own_from = 4 * MiB, .own_if_better = MiB / 2},
+	    {.priority = 1.0f, .block = 32 * MiB, .own_from = 4 * MiB, .own_if_better = 4 * MiB},
+	}};
+	const auto& rule      = Rules[static_cast<size_t>(memory_class)];
+	const auto& needed    = requirements.memoryRequirements;
+	const auto* dedicated = static_cast<const vk::MemoryDedicatedRequirements*>(requirements.pNext);
+
+	VmaAllocationCreateInfo create {};
+	create.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	create.priority      = rule.priority;
+	uint32_t type        = 0;
+	auto     result = static_cast<vk::Result>(vmaFindMemoryTypeIndex(allocator, needed.memoryTypeBits, &create, &type));
+	if (result != vk::Result::eSuccess) {
+		return result;
+	}
+	create.memoryTypeBits = 1u << type;
+	if (dedicated->requiresDedicatedAllocation || needed.size >= rule.own_from ||
+	    (dedicated->prefersDedicatedAllocation && needed.size >= rule.own_if_better)) {
+		create.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	} else {
+		std::lock_guard lock(m_memory_pools_mutex);
+		auto&           pool = m_memory_pools[{type, memory_class}];
+		if (pool == nullptr) {
+			VmaPoolCreateInfo pool_info {};
+			pool_info.memoryTypeIndex = type;
+			pool_info.blockSize       = rule.block;
+			pool_info.priority        = rule.priority;
+			result                    = static_cast<vk::Result>(vmaCreatePool(allocator, &pool_info, &pool));
+			if (result != vk::Result::eSuccess) {
+				return result;
+			}
+		}
+		create.pool = pool;
+	}
+	if (image != VK_NULL_HANDLE) {
+		result = static_cast<vk::Result>(vmaAllocateMemoryForImage(allocator, image, &create, &allocation, nullptr));
+	} else {
+		result = static_cast<vk::Result>(vmaAllocateMemoryForBuffer(allocator, buffer, &create, &allocation, nullptr));
+	}
+	if (result != vk::Result::eSuccess) {
+		allocation = nullptr;
+		return result;
+	}
+	result = static_cast<vk::Result>(image != VK_NULL_HANDLE ? vmaBindImageMemory(allocator, allocation, image)
+	                                                         : vmaBindBufferMemory(allocator, allocation, buffer));
+	if (result != vk::Result::eSuccess) {
+		vmaFreeMemory(allocator, allocation);
+		allocation = nullptr;
+	}
+	return result;
+}
+
+vk::Result GraphicContext::CreateDeviceBuffer(const vk::BufferCreateInfo& info, VkBuffer& buffer,
+                                              VmaAllocation& allocation) {
+	if (!MemoryPoolsWanted()) {
+		return vk::Result::eErrorFeatureNotPresent;
+	}
+	vk::Buffer native;
+	auto       result = device.createBuffer(&info, nullptr, &native);
+	if (result != vk::Result::eSuccess) {
+		return result;
+	}
+	vk::MemoryDedicatedRequirements       dedicated {};
+	vk::MemoryRequirements2               requirements {.pNext = &dedicated};
+	const vk::BufferMemoryRequirementsInfo2 query {.buffer = native};
+	device.getBufferMemoryRequirements2(&query, &requirements);
+	result = PlaceOnCard(requirements, MemoryClass::Buffers, native, VK_NULL_HANDLE, allocation);
+	if (result != vk::Result::eSuccess) {
+		device.destroyBuffer(native, nullptr);
+		return result;
+	}
+	buffer = native;
+	return result;
+}
+
+vk::Result GraphicContext::CreateDeviceImage(const vk::ImageCreateInfo& info, VkImage& image,
+                                             VmaAllocation& allocation) {
+	if (!MemoryPoolsWanted()) {
+		return vk::Result::eErrorFeatureNotPresent;
+	}
+	vk::Image native;
+	auto      result = device.createImage(&info, nullptr, &native);
+	if (result != vk::Result::eSuccess) {
+		return result;
+	}
+	vk::MemoryDedicatedRequirements        dedicated {};
+	vk::MemoryRequirements2                requirements {.pNext = &dedicated};
+	const vk::ImageMemoryRequirementsInfo2 query {.image = native};
+	device.getImageMemoryRequirements2(&query, &requirements);
+	const auto written = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	result = PlaceOnCard(requirements, info.usage & written ? MemoryClass::Targets : MemoryClass::Textures, VK_NULL_HANDLE,
+	                     native, allocation);
+	if (result != vk::Result::eSuccess) {
+		device.destroyImage(native, nullptr);
+		return result;
+	}
+	image = native;
+	return result;
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
@@ -296,9 +427,12 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		}
 	}
 	if (native_image == VK_NULL_HANDLE) {
-		auto result = static_cast<vk::Result>(vmaCreateImage(
-		    allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info,
-		    &native_image, &image.allocation, nullptr));
+		auto result = CreateDeviceImage(image_info, native_image, image.allocation);
+		if (result != vk::Result::eSuccess) {
+			result = static_cast<vk::Result>(vmaCreateImage(
+			    allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info,
+			    &native_image, &image.allocation, nullptr));
+		}
 		if (result != vk::Result::eSuccess) {
 			DestroyRecycledImages(allocator);
 			result = static_cast<vk::Result>(vmaCreateImage(
