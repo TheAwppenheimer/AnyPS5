@@ -2316,6 +2316,29 @@ void ReadStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& s
 	}
 }
 
+void ReadTableStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
+	if (program.stage != ShaderType::Compute) return;
+	const auto roots = std::min({program.info.buffers.size(), program.buffer_vector_access.size(),
+	                             specialization.buffers.size()});
+	const auto served = [&](const ResourceSpecialization::Buffer& buffer) {
+		if (buffer.indirect_root >= roots || !program.buffer_vector_access[buffer.indirect_root]) return false;
+		const auto& root = program.info.buffers[buffer.indirect_root];
+		return root.formatted && root.read && !root.written && !root.atomic &&
+		       (buffer.packed_stride & BufferStrideMask) != 0u && (buffer.packed_stride & ~BufferStrideMask) == 0u;
+	};
+	std::vector<uint32_t> strides(roots);
+	std::vector<bool>     mixed(roots);
+	for (const auto& buffer: specialization.buffers) {
+		if (!served(buffer)) continue;
+		auto& stride = strides[buffer.indirect_root];
+		if (stride != 0u && stride != buffer.packed_stride) mixed[buffer.indirect_root] = true;
+		stride = buffer.packed_stride;
+	}
+	for (auto& buffer: specialization.buffers) {
+		if (served(buffer) && mixed[buffer.indirect_root]) buffer.packed_stride = RuntimeBufferStride;
+	}
+}
+
 #if defined(ANYPS5_KYTY)
 bool SharesEmptyBuffers() {
 	static const bool on = [] {
@@ -2605,6 +2628,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 #endif
 	}
+	ReadTableStridesAtRunTime(program, specialization);
 	snapshot.images.resize(program.info.images.size());
 	specialization.images.resize(program.info.images.size());
 	auto previous_tables = std::move(snapshot.image_tables);

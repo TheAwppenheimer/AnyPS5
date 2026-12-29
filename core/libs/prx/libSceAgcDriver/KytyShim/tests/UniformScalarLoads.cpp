@@ -102,6 +102,7 @@ struct Compiled {
 	std::vector<uint32_t> uniform_reads;
 	std::vector<uint32_t> storage_only;
 	uint32_t              indirect_typed_loads = 0;
+	uint32_t              indirect_half_loads  = 0;
 	std::vector<uint32_t> spirv;
 };
 
@@ -152,6 +153,7 @@ Compiled Compile(const std::vector<uint32_t>& code, const std::array<uint32_t, 1
 			if (IR::BufferAccessOf(inst.GetOpcode()) != IR::BufferAccess::Read) continue;
 			const auto& mem = compiled.program.memory_info.at(inst.Flags<IR::MemoryFlags>().index);
 			if (mem.kind == IR::ResourceKind::IndirectBuffer && mem.typed) ++result.indirect_typed_loads;
+			if (mem.kind == IR::ResourceKind::IndirectBuffer && mem.formatted && mem.data_bits == 16u) ++result.indirect_half_loads;
 		}
 	}
 	for (const auto& buffer: compiled.program.info.buffers) {
@@ -282,6 +284,32 @@ void IndirectTypedLoad() {
 	const auto compiled = Compile(code, user_data, true);
 	Check(compiled.ok && compiled.valid, "typed load from a GPU-selected buffer: " + compiled.messages);
 	Check(compiled.indirect_typed_loads == 1u, "the typed load keeps its GPU-selected V#");
+}
+
+void IndirectHalfLoads() {
+	// BUFFER_LOAD_FORMAT_D16_X, _XY, _XYZ, _XYZW and _D16_HI_X.
+	constexpr std::array<uint32_t, 5> loads {0xe2001000u, 0xe2041000u, 0xe2081000u, 0xe20c1000u, 0xe0981000u};
+	auto user_data = ConstantUserData(1u);
+	for (uint32_t entry = 0; entry < 2u; ++entry) {
+		const auto sharp = MakeSharp(SrtAddress + 256u * entry, 256u, Format32UInt, SwizzleXyzw, 3u);
+		for (size_t word = 0; word < sharp.size(); ++word)
+			Poke(ConstantAddress + 16u * entry + 4u * word, sharp[word]);
+	}
+	std::vector<uint32_t> every {0xd760000cu, 0x00000500u, 0x870c810cu, 0x8f0c840cu, 0xf4280304u, 0x18000000u, WaitAll};
+	const auto prefix = every;
+	for (const auto load: loads) {
+		std::vector<uint32_t> code = prefix;
+		code.insert(code.end(), {load, 0x80030200u, WaitAll, 0xe0781000u, 0x80010200u, EndProgram});
+		every.insert(every.end(), {load, 0x80030200u, WaitAll, 0xe0781000u, 0x80010200u});
+		const auto name     = "16-bit formatted load " + std::to_string(load) + " from a GPU-selected buffer: ";
+		const auto compiled = Compile(code, user_data, true);
+		Check(compiled.ok && compiled.valid, name + compiled.messages);
+		Check(compiled.indirect_half_loads == 1u, name + "the load keeps its GPU-selected V#");
+	}
+	every.push_back(EndProgram);
+	const auto compiled = Compile(every, user_data, true);
+	Check(compiled.ok && compiled.valid, "16-bit formatted loads of every width in one program: " + compiled.messages);
+	Check(compiled.indirect_half_loads == loads.size(), "every 16-bit formatted load keeps its GPU-selected V#");
 }
 
 const IR::Inst* ReadLaneSource(IR::Value value) {
@@ -465,6 +493,7 @@ int main() {
 	}
 	try {
 		IndirectTypedLoad();
+		IndirectHalfLoads();
 	} catch (const Common::SoftExitError& error) {
 		Check(false, error.what());
 	}

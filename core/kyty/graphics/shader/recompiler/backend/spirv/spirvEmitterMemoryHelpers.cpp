@@ -11,7 +11,7 @@ uint32_t EmitPushDataLoad(EmitterState& state, uint32_t index) {
 	return value;
 }
 
-static uint32_t EmitShaderDataDwordLoadAt(EmitterState& state, uint32_t dword_index) {
+uint32_t EmitShaderDataDwordLoadAt(EmitterState& state, uint32_t dword_index) {
 	if (state.program.bindings.UsesPushData()) return EmitPushDataLoad(state, dword_index);
 	if (state.shader_data_storage_variable != 0) {
 		const auto pointer = state.builder.AllocateId();
@@ -201,20 +201,56 @@ uint32_t SharedIndirectBufferResource(const EmitterState& state, uint32_t resour
 	return representative;
 }
 
+std::vector<IndirectBufferGroup> GroupIndirectBuffers(const EmitterState& state, uint32_t resource) {
+	const auto& buffers = state.program.info.buffers;
+	const auto& root    = buffers[resource];
+	if (state.program.table_mode || root.indirect_root != resource || root.written || root.atomic ||
+	    root.indirect_resources.size() < 4u || root.indirect_resources.front() != resource ||
+	    SharedIndirectBufferResource(state, resource) != UINT32_MAX) {
+		return {};
+	}
+	const auto first_child = buffers[root.indirect_resources[1]].descriptor_index;
+	std::vector<IndirectBufferGroup> groups;
+	for (uint32_t ordinal = 0; ordinal < root.indirect_resources.size(); ++ordinal) {
+		const auto  index     = root.indirect_resources[ordinal];
+		const auto& candidate = buffers[index];
+		if (candidate.descriptor_index == UINT32_MAX ||
+		    (ordinal != 0u && candidate.descriptor_index != first_child + ordinal - 1u)) return {};
+		auto group = std::ranges::find_if(groups, [&](const IndirectBufferGroup& known) {
+			const auto& shared = buffers[known.representative];
+			return candidate.packed_stride == shared.packed_stride &&
+			       candidate.descriptor_format == shared.descriptor_format &&
+			       candidate.descriptor_swizzle == shared.descriptor_swizzle;
+		});
+		if (group == groups.end()) group = groups.insert(groups.end(), {.representative = index});
+		group->ordinals.push_back(ordinal);
+	}
+	if (groups.size() * 2u > root.indirect_resources.size()) return {};
+	std::ranges::stable_sort(groups, [](const auto& a, const auto& b) { return a.ordinals.size() > b.ordinals.size(); });
+	return groups;
+}
+
 void EmitMemoryBindings(EmitterState& state) {
 	if (state.program.table_mode) return;
 	const auto count = state.program.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::Buffers)];
 	state.memory_byte_offsets.resize(count);
 	state.memory_byte_sizes.resize(count);
 	state.memory_strides.assign(count, 0u);
+	std::vector<bool> dynamic_offsets(count);
+	for (uint32_t resource = 0; resource < state.program.info.buffers.size(); ++resource) {
+		if (GroupIndirectBuffers(state, resource).empty()) continue;
+		for (const auto candidate: state.program.info.buffers[resource].indirect_resources) {
+			dynamic_offsets[state.program.info.buffers[candidate].descriptor_index] = true;
+		}
+	}
 	for (const auto& buffer: state.program.info.buffers) {
 		if (buffer.descriptor_index < count && IR::HasRuntimeStride(buffer.packed_stride) &&
+		    !dynamic_offsets[buffer.descriptor_index] &&
 		    state.memory_strides[buffer.descriptor_index] == 0u) {
 			state.memory_strides[buffer.descriptor_index] = EmitShaderDataDwordLoad(
 			    state, state.program.bindings.StrideDword() + buffer.descriptor_index);
 		}
 	}
-	std::vector<bool> dynamic_offsets(count);
 	for (uint32_t resource = 0; resource < state.program.info.buffers.size(); ++resource) {
 		if (SharedIndirectBufferResource(state, resource) == UINT32_MAX) continue;
 		for (const auto candidate: state.program.info.buffers[resource].indirect_resources) {

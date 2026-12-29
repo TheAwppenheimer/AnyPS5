@@ -82,6 +82,9 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 bool ReadsStrideAtRunTime(const ResourcePlan& program, uint32_t index,
                           const ResourceSpecialization::Buffer& buffer);
 void ReadStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
+// The read-only formatted buffer tables of a compute program whose records have several sizes read the size with the
+// buffer: a table whose sizes change keeps its module, and one access serves every size.
+void ReadTableStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
 #if defined(ANYPS5_KYTY)
 bool SharesEmptyBuffers();
 void ShareNullBufferVariants(const ResourcePlan& program, ResourceSpecialization& specialization,

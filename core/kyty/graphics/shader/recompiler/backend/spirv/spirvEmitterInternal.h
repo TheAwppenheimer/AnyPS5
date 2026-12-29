@@ -153,6 +153,7 @@ struct EmitterState {
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
 	std::vector<uint32_t>                           memory_strides;
+	uint32_t                                        selected_stride = 0;
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
@@ -520,6 +521,7 @@ inline constexpr auto EmitAddU32 = EmitNative<spv::OpIAdd, IR::Type::U32, uint32
 uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs);
 
 uint32_t EmitShaderDataDwordLoad(EmitterState& state, uint32_t dword_index);
+uint32_t EmitShaderDataDwordLoadAt(EmitterState& state, uint32_t dword_index);
 uint32_t EmitPushDataLoad(EmitterState& state, uint32_t index);
 
 uint32_t StorageBufferPackedStride(const EmitterState& state, const IR::MemoryInfo& mem);
@@ -527,6 +529,14 @@ uint32_t StorageBufferPackedStride(const EmitterState& state, const IR::MemoryIn
 Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::MemoryInfo& mem);
 
 uint32_t SharedIndirectBufferResource(const EmitterState& state, uint32_t resource);
+
+struct IndirectBufferGroup {
+	uint32_t              representative = 0;
+	std::vector<uint32_t> ordinals;
+};
+// The candidates of a read-only table SharedIndirectBufferResource refuses, by what the code of a load depends on, the
+// largest group first. Empty when the candidates do not repeat enough or their slots are not consecutive.
+std::vector<IndirectBufferGroup> GroupIndirectBuffers(const EmitterState& state, uint32_t resource);
 
 void EmitMemoryBindings(EmitterState& state);
 

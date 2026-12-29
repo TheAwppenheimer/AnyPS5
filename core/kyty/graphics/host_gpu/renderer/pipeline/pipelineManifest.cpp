@@ -2604,6 +2604,17 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 				return;
 			}
 		}
+		if (const auto fixed = specialization; record.stage == ShaderType::Compute) {
+			ShaderRecompiler::IR::ReadTableStridesAtRunTime(*plan, specialization);
+			if (specialization != fixed) {
+				LockPrograms();
+				compiled = FindCompiledModule(key, specialization, record.push_data_cursor);
+				UnlockPrograms();
+				if (compiled != nullptr) {
+					return;
+				}
+			}
+		}
 #if defined(ANYPS5_KYTY)
 		const auto recorded = specialization;
 		ShaderRecompiler::IR::ShareNullBufferVariants(
