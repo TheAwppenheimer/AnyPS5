@@ -381,6 +381,9 @@ private:
 	void                      UntrackImage(ImageId id);
 	void                      UntrackImageHead(ImageId id);
 	void                      UntrackImageTail(ImageId id);
+#if defined(KYTY_LIVE_TEST)
+	void RunLiveTextureCommands() KYTY_REQUIRES(m_lock);
+#endif
 	[[nodiscard]] static bool PartialDirtyCandidate(const Image& image);
 	[[nodiscard]] bool        TryInvalidatePartial(Image& image, uint64_t address, uint64_t size,
 	                                                uint64_t granule);

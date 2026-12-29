@@ -12,6 +12,7 @@
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -1584,6 +1585,9 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	}
 	frame->Configure(m_impl->window.graphic_ctx,
 	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::SavePicture(m_impl->renderer, buffer, image);
+#endif
 	frame->CopyFrom(buffer, image);
 	if (headset) {
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,

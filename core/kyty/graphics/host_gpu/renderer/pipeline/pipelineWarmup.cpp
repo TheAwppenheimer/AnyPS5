@@ -88,6 +88,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	m_store.Open(path, header, kept);
 	const auto modules = MapModules();
 #if defined(ANYPS5_KYTY)
+	DumpStoredVersions();
 	const bool shared = WarmUpSharedCache(m_graphics);
 	const bool lookup = driver_cache_restored && !shared && m_graphics.pipeline_cache_lookup_enabled;
 	std::vector<std::function<void(vk::PipelineCache)>> jobs;
@@ -194,6 +195,45 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	                                                          start)
 	        .count()));
 }
+
+#if defined(ANYPS5_KYTY)
+// KYTY_DUMP_VERSIONS=<file>: the inputs that tell the stored versions of a shader apart, for shaders with 4 or more.
+void PipelineCache::DumpStoredVersions() const {
+	const char* path = std::getenv("KYTY_DUMP_VERSIONS");
+	if (path == nullptr) return;
+	std::FILE* out = std::fopen(path, "w");
+	if (out == nullptr) return;
+	for (const auto& program: m_program_cache | std::views::values) {
+		if (program.modules.size() < 4u) continue;
+		for (const auto& module: program.modules) {
+			const auto& spec = module.specialization;
+			fmt::print(out, "M {:016x} {} {:016x}\n", module.info.shader_hash, static_cast<uint32_t>(module.info.stage),
+			           module.id);
+			for (size_t i = 0; i < spec.buffers.size(); ++i) {
+				const auto& v = spec.buffers[i];
+				fmt::print(out, "B {} s{:x} f{} w{:x} z{} e{} r{} o{} n{}\n", i, v.packed_stride, static_cast<uint32_t>(v.descriptor_format),
+				           v.descriptor_swizzle, v.zero_stride_oob, v.scalar_empty, static_cast<int32_t>(v.indirect_root),
+				           v.indirect_mapping_offset, v.indirect_search_iterations);
+			}
+			for (size_t i = 0; i < spec.images.size(); ++i) {
+				const auto& v = spec.images[i];
+				fmt::print(out, "I {} c{} d{} m{} f{} w{:x} g{} r{} o{} n{} t{} k{} p{} x{:x} cube{} sd{} fm{} h{}\n", i,
+				           static_cast<uint32_t>(v.numeric_class), static_cast<uint32_t>(v.dimension), v.mip_count,
+				           static_cast<uint32_t>(v.conversion_format), v.shader_swizzle, static_cast<uint32_t>(v.srgb_decode),
+				           static_cast<int32_t>(v.indirect_root), v.indirect_mapping_offset, v.indirect_search_iterations,
+				           static_cast<int32_t>(v.table), v.table_capacity, v.table_mapping_offset, v.table_entry_mask, v.cube,
+				           v.skip_degamma, v.fmask, v.heap);
+			}
+			for (size_t i = 0; i < spec.samplers.size(); ++i) {
+				const auto& v = spec.samplers[i];
+				fmt::print(out, "S {} r{} o{} n{}\n", i, static_cast<int32_t>(v.indirect_root), v.indirect_mapping_offset,
+				           v.indirect_search_iterations);
+			}
+		}
+	}
+	std::fclose(out);
+}
+#endif
 
 PipelineCache::ModuleMap PipelineCache::MapModules() const {
 	ModuleMap modules {{0, nullptr}};

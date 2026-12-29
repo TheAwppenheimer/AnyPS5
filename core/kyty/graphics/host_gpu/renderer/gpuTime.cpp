@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
@@ -12,9 +13,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fmt/format.h>
 #include <mutex>
 #include <stop_token>
@@ -93,6 +96,51 @@ struct Totals {
 	std::unordered_map<Key, Row, KeyHash> shaders;
 	std::unordered_map<uint32_t, Row>     markers;
 };
+
+#if defined(KYTY_LIVE_TEST)
+struct FrameKey {
+	uint64_t a          = 0;
+	uint64_t b          = 0;
+	uint64_t depth_view = 0;
+	uint32_t marker     = 0;
+	uint32_t width      = 0;
+	uint32_t height     = 0;
+	bool     draw       = false;
+
+	bool operator==(const FrameKey&) const = default;
+};
+
+struct FrameKeyHash {
+	size_t operator()(const FrameKey& key) const noexcept {
+		uint64_t hash = key.a;
+		for (const uint64_t part: {key.b, key.depth_view, static_cast<uint64_t>(key.marker) << 1u | (key.draw ? 1u : 0u),
+		                           static_cast<uint64_t>(key.width) << 32u | key.height}) {
+			hash = (hash ^ (hash >> 29u)) * 0xbf58476d1ce4e5b9ull + part;
+		}
+		return static_cast<size_t>(hash ^ (hash >> 32u));
+	}
+};
+
+struct FrameRow {
+	uint32_t count     = 0;
+	uint32_t indirect  = 0;
+	uint64_t instances = 0;
+};
+
+// While frame_log.on exists in the working directory, frame_log.txt gets the draws and dispatches of every flip.
+struct FrameLog {
+	std::unordered_map<FrameKey, FrameRow, FrameKeyHash> rows;
+	std::FILE*                                           file    = nullptr;
+	uint64_t                                             flip    = 0;
+	uint32_t                                             markers = 0;
+	bool                                                 on      = false;
+};
+
+FrameLog& GetFrameLog() {
+	static auto* log = new FrameLog;
+	return *log;
+}
+#endif
 
 struct State {
 	bool          init_done   = false;
@@ -453,13 +501,68 @@ void AfterDraw(CommandBuffer& buffer, uint64_t vertex_hash, uint64_t pixel_hash)
 
 void AfterDispatch(CommandBuffer& buffer, uint64_t compute_hash) {
 	auto& s = GetState();
+#if defined(KYTY_LIVE_TEST)
+	if (auto& log = GetFrameLog(); log.on) {
+		log.rows[{compute_hash, 0, 0, s.marker, 0, 0, false}].count++;
+	}
+#endif
 	if (s.current != nullptr) {
 		Mark(s, buffer, Kind::Dispatch, compute_hash, 0);
 	}
 }
 
+#if defined(KYTY_LIVE_TEST)
+void NoteDraw(uint64_t vertex_hash, uint64_t pixel_hash, const DrawTarget& target) {
+	auto& log = GetFrameLog();
+	if (!log.on) {
+		return;
+	}
+	auto& row = log.rows[{vertex_hash, pixel_hash, target.depth_view, GetState().marker, target.width, target.height, true}];
+	row.count++;
+	row.indirect += target.indirect ? 1u : 0u;
+	row.instances += target.instances;
+}
+
+static void WriteFrameLog(State& s) {
+	auto& log = GetFrameLog();
+	log.flip++;
+	if (log.on && log.file != nullptr) {
+		{
+			std::scoped_lock lock(s.marker_mutex);
+			for (; log.markers < s.marker_names.size(); log.markers++) {
+				std::fprintf(log.file, "M %u %s\n", log.markers, s.marker_names[log.markers].c_str());
+			}
+		}
+		const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+		                     std::chrono::system_clock::now().time_since_epoch()).count();
+		std::fprintf(log.file, "F %llu %lld\n", static_cast<unsigned long long>(log.flip), static_cast<long long>(now));
+		for (const auto& [key, row]: log.rows) {
+			std::fprintf(log.file, "%c %u %016llx %016llx %llx %ux%u %u %u %llu\n", key.draw ? 'D' : 'C', key.marker,
+			             static_cast<unsigned long long>(key.a), static_cast<unsigned long long>(key.b),
+			             static_cast<unsigned long long>(key.depth_view), key.width, key.height, row.count, row.indirect,
+			             static_cast<unsigned long long>(row.instances));
+		}
+	}
+	log.rows.clear();
+	std::error_code error;
+	const bool      on = std::filesystem::exists("frame_log.on", error);
+	if (on && log.file == nullptr) {
+		log.file    = std::fopen("frame_log.txt", "wb");
+		log.markers = 0;
+	} else if (!on && log.file != nullptr) {
+		std::fclose(log.file);
+		log.file = nullptr;
+	}
+	log.on = on && log.file != nullptr;
+	LiveTest::AtFlip(log.flip);
+}
+#endif
+
 void NoteFlip() {
 	auto& s = GetState();
+#if defined(KYTY_LIVE_TEST)
+	WriteFrameLog(s);
+#endif
 	if (s.current != nullptr) {
 		s.current->flips++;
 	} else {
@@ -485,6 +588,10 @@ uint32_t InternMarker(const char* text, size_t max_bytes) {
 
 void SetMarker(uint32_t marker) {
 	GetState().marker = marker;
+}
+
+uint32_t CurrentMarker() {
+	return GetState().marker;
 }
 
 }

@@ -25,8 +25,18 @@ void AfterDraw(CommandBuffer& buffer, uint64_t vertex_hash, uint64_t pixel_hash)
 void AfterDispatch(CommandBuffer& buffer, uint64_t compute_hash);
 void NoteFlip();
 
+struct DrawTarget {
+	uint64_t depth_view = 0;
+	uint32_t width      = 0;
+	uint32_t height     = 0;
+	uint32_t instances  = 0;
+	bool     indirect   = false;
+};
+void NoteDraw(uint64_t vertex_hash, uint64_t pixel_hash, const DrawTarget& target);
+
 [[nodiscard]] uint32_t InternMarker(const char* text, size_t max_bytes);
 void                   SetMarker(uint32_t marker);
+[[nodiscard]] uint32_t CurrentMarker();
 
 }
 

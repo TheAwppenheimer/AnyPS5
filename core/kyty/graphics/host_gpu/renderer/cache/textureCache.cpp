@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
@@ -35,6 +36,7 @@
 #include <string_view>
 #endif
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -247,6 +249,7 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 }
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
+	KYTY_LIVE_WATCH("new image", info.data.address, info.data.size, 0);
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	AttachImageVersion(id);
 	RegisterImage(id);
@@ -674,6 +677,7 @@ ImageId TextureCache::CopyDepthForFeedback(ImageId depth_id, const ImageSubresou
 }
 
 void TextureCache::FreeImage(ImageId id) {
+	KYTY_LIVE_WATCH("free image", m_slot_images[id].info.data.address, m_slot_images[id].info.data.size, 0);
 	auto& image = m_slot_images[id];
 	if (image.IsGpuModified()) {
 		NoteDiscardedTarget(id, image);
@@ -1207,6 +1211,7 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 }
 
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
+	KYTY_LIVE_WATCH("copy image", m_slot_images[destination_id].info.data.address, m_slot_images[destination_id].info.data.size, m_slot_images[source_id].info.data.address);
 	RefreshCopySource(source_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
@@ -1672,6 +1677,7 @@ bool TextureCache::CanDownload(const Image& image) const {
 }
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+	KYTY_LIVE_WATCH("upload", image.info.data.address, image.info.data.size, image.IsBufferModified() ? 1 : 0);
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -2901,6 +2907,7 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 }
 
 void TextureCache::CommitGpuWrite(Image& image) {
+	KYTY_LIVE_WATCH("gpu write", image.info.data.address, image.info.data.size, 0);
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
@@ -3477,6 +3484,7 @@ void TextureCache::ProtectPendingImageWriteBacks(uint64_t address, uint64_t size
 }
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+	KYTY_LIVE_WATCH("gpu buffer write", address, size, 0);
 	DropPendingMetaClears(address, size);
 	Common::ScopedLock lock {m_lock};
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
@@ -3529,6 +3537,7 @@ void TextureCache::ApplyPartialBufferCopy(uint64_t address, uint64_t size, const
 }
 
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
+	KYTY_LIVE_WATCH("copy to image?", address, size, source);
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 8> targets;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { targets.push_back(id); });
@@ -3651,6 +3660,7 @@ void TextureCache::DeferInvalidation(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
+	KYTY_LIVE_WATCH("cpu write", address, size, 0);
 	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
@@ -3992,6 +4002,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
+	KYTY_LIVE_WATCH("unmap", address, size, 0);
 	Common::ScopedLock lock {m_lock};
 	DiscardParkedImages(address, size);
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
@@ -4015,6 +4026,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::MapMemory(uint64_t address, uint64_t size) {
+	KYTY_LIVE_WATCH("map", address, size, 0);
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 8> mapped_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
@@ -4032,8 +4044,65 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
+#if defined(KYTY_LIVE_TEST)
+// Debug commands of live.txt: which sampled textures have empty blocks in guest memory, and a fresh upload of all of them.
+[[gnu::noinline]] void TextureCache::RunLiveTextureCommands() {
+	const bool list   = LiveTest::TakeTextureList();
+	const bool reload = LiveTest::TakeReload();
+	if (!list && !reload) {
+		return;
+	}
+	constexpr uint64_t   Block = uint64_t {64} << 10u;
+	std::vector<ImageId> ids;
+	m_lru_cache.ForEachItemBelow(m_gc_tick, [&](ImageId id) { ids.push_back(id); });
+	std::vector<uint8_t> bytes(Block);
+	uint32_t             reloaded = 0;
+	for (const auto id: ids) {
+		auto*       image = m_slot_images.try_get(id);
+		const auto& info  = image->info;
+		if (image->depth_id || info.IsDepth() || image->usage.render_target || image->usage.video_out ||
+		    image->IsGpuModified() || image->IsBufferModified() || info.data.size < Block) {
+			continue;
+		}
+		if (list) {
+			std::string map;
+			uint32_t    unbacked = 0;
+			uint32_t    empty    = 0;
+			for (uint64_t at = 0; at + Block <= info.data.size; at += Block) {
+				const auto address = info.data.address + at;
+				const bool backed  = LibKernel::Memory::IsBackingReadable(address, Block);
+				const bool read    = LibKernel::Memory::CopySparseMemory(address, bytes.data(), Block);
+				const bool zero    = !read || std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0; });
+				unbacked += backed ? 0u : 1u;
+				empty += zero ? 1u : 0u;
+				map += !read ? '?' : backed ? (zero ? '0' : '#') : (zero ? '.' : '+');
+			}
+			LiveTest::Note(fmt::format("texture {} {:x} size {:x} format {} guest {} {}x{}x{} levels {} layers {} tile {} meta {} partial {} "
+			                           "tracked {} dirty {}{} lru {} unbacked {} empty {} of {} map {}",
+			                           id.index, info.data.address, info.data.size, static_cast<uint32_t>(info.pixel_format),
+			                           static_cast<uint32_t>(info.guest_format), info.extent.width, info.extent.height,
+			                           info.extent.depth, info.resources.levels, info.resources.layers,
+			                           static_cast<uint32_t>(info.tile_mode),
+			                           info.metadata.compression != VideoOutCompression::Uncompressed ? 1 : 0,
+			                           PartialDirtyCandidate(*image) ? 1 : 0, image->IsTracked() ? 1 : 0,
+			                           image->IsDefinitelyCpuDirty() ? 1 : 0, image->IsMaybeCpuDirty() ? 1 : 0,
+			                           m_gc_tick - image->lru_tick, unbacked, empty, map.size(), map));
+		}
+		if (reload && info.metadata.compression == VideoOutCompression::Uncompressed) {
+			image->MarkCpuDirty();
+			UntrackImage(id);
+			reloaded++;
+		}
+	}
+	LiveTest::Note(fmt::format("textures: {} images, {} marked for a fresh upload", ids.size(), reloaded));
+}
+#endif
+
 void TextureCache::RunGarbageCollector() {
 	Common::ScopedLock lock {m_lock};
+#if defined(KYTY_LIVE_TEST)
+	RunLiveTextureCommands();
+#endif
 	const uint64_t   tick = m_gc_tick++;
 	{
 		Common::ScopedLock pending {m_pending_meta_lock};

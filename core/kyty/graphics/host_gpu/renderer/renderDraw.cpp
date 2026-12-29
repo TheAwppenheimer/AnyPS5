@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/gpuTime.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -2302,6 +2303,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (state.ps_active) {
 		PrepareDrawRayTracing(m_context, buffer, bindings.pixel);
 	}
+#if defined(KYTY_LIVE_TEST)
+	const uint64_t live_pixel = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0;
+	if (GpuTime::Enabled() && state.ps_active) {
+		LiveTest::BeforeShader(m_context, buffer, live_pixel, true, bindings.pixel);
+	}
+#endif
 	auto vk_buffer = buffer.Handle();
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
@@ -2396,7 +2403,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		GpuTime::BeforeWork(buffer);
 	}
 #endif
-	if (mesh_task) {
+#if defined(KYTY_LIVE_TEST)
+	const bool skipped = gpu_time && LiveTest::SkipDraw(state.vertex_info[0].stage.module->info.shader_hash, live_pixel,
+	                                                    rendering.width, rendering.height);
+#else
+	constexpr bool skipped = false;
+#endif
+	if (skipped) {
+	} else if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
 		const auto  rows   = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
@@ -2432,6 +2446,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (gpu_time) {
 		GpuTime::AfterDraw(buffer, state.vertex_info[0].stage.module->info.shader_hash,
 		                   state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0);
+#if defined(KYTY_LIVE_TEST)
+		GpuTime::DrawTarget target;
+		target.depth_view = reinterpret_cast<uint64_t>(static_cast<VkImageView>(rendering.depth_stencil_attachment.image_view));
+		target.width      = rendering.width;
+		target.height     = rendering.height;
+		target.instances  = args_buffer.first == nullptr ? draw.instance_count : 0u;
+		target.indirect   = args_buffer.first != nullptr;
+		GpuTime::NoteDraw(state.vertex_info[0].stage.module->info.shader_hash,
+		                  state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0, target);
+#endif
 	}
 #endif
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);

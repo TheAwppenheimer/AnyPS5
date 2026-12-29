@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/gpuTime.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -3322,6 +3323,11 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); },
 		    true);
 #endif
+#if defined(KYTY_LIVE_TEST)
+		if (LiveTest::FinishAtFlip()) {
+			GetScheduler().Finish();
+		} else
+#endif
 		GetScheduler().Flush();
 #if defined(ANYPS5_KYTY)
 		NoteAbFlip();
@@ -3353,6 +3359,11 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 #else
 		GetScheduler().DeferHostOperation(
 		    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); }, true);
+#endif
+#if defined(KYTY_LIVE_TEST)
+		if (LiveTest::FinishAtFlip()) {
+			GetScheduler().Finish();
+		} else
 #endif
 		GetScheduler().Flush();
 #if defined(ANYPS5_KYTY)

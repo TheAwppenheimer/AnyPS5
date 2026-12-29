@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -25,6 +26,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <string>
 
@@ -343,6 +345,28 @@ void ApplyDepthStencilTestState(const HW::Context& hw, RenderDepthInfo& r) {
 	}
 }
 
+// Out of line, so the busy function that calls it keeps the control flow of the PGO profile.
+[[gnu::noinline]] static void LogDepthTarget(const HW::Context& hw, const RenderDepthInfo& r) {
+	if (!LiveTest::PlaneLog()) {
+		return;
+	}
+	const auto& z           = hw.GetDepthRenderTarget();
+	const auto& dc          = hw.GetDepthControl();
+	const bool  has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
+	const auto& sc = hw.GetStencilControl();
+	const auto& sm = hw.GetStencilMask();
+	LiveTest::NoteTarget(fmt::format(
+	    "target depth {:x} stencil {:x} htile {:x}{} image {} depth test {} write {} clear {}{} value {} stencil {} "
+	    "func {} ops {}/{}/{} back {} func {} ops {}/{}/{} ref {} op {} masks {:x}/{:x}",
+	    z.z_read_base_addr, has_stencil ? z.stencil_write_base_addr : 0,
+	    z.z_info.htile_acceleration ? z.htile_data_base_addr : 0, z.stencil_info.htile_stencil_disabled ? " (no stencil)" : "",
+	    r.image_id.index, dc.z_enable ? 1 : 0, r.depth_write_enable ? 1 : 0, r.depth_clear_enable ? "d" : "-",
+	    r.stencil_clear_enable ? "s" : "-", r.stencil_clear_value, r.stencil_test_enable ? 1 : 0, dc.stencilfunc,
+	    sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail, dc.backface_enable ? 1 : 0, dc.stencilfunc_bf,
+	    sc.stencil_fail_bf, sc.stencil_zpass_bf, sc.stencil_zfail_bf, sm.stencil_testval, sm.stencil_opval,
+	    sm.stencil_mask, sm.stencil_writemask));
+}
+
 void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepthInfo& r) {
 	KYTY_PROFILER_FUNCTION();
 	r = {};
@@ -433,6 +457,8 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	auto& cache = m_context.GetTextureCache();
 	r.image_id = cache.FindImage(r.desc);
 	BindRenderTarget(r.image_id);
+	LogDepthTarget(hw, r);
+
 }
 
 bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {

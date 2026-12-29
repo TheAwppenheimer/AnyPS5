@@ -308,6 +308,10 @@ target_link_libraries(kyty_gpu
     PRIVATE zarchive libzstd_static SPIRV-Tools-opt SPIRV-Tools-static)
 target_compile_features(kyty_gpu PUBLIC cxx_std_20)
 target_compile_definitions(kyty_gpu PUBLIC ANYPS5_KYTY=1)
+option(KYTY_LIVE_TEST "Debug switches that change while the game runs (renderer/liveTest.h); costs busy functions their PGO profile" OFF)
+if(KYTY_LIVE_TEST)
+    target_compile_definitions(kyty_gpu PUBLIC KYTY_LIVE_TEST=1)
+endif()
 
 option(KYTY_THREAD_SAFETY "Check the thread safety annotations of the Kyty core with Clang -Wthread-safety, as errors in the files of cmake/KytyThreadSafety.cmake (Linux only)" ON)
 if(KYTY_THREAD_SAFETY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

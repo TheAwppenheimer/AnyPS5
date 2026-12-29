@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/gpuTime.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -298,6 +299,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		const auto  binding     = ResolveTexture(resource, resources.images[0]);
 		const auto& destination = binding.desc.info.data;
+		LiveTest::NoteFill(destination.address, fill.value, program.shader_hash);
 		if (!FillSourcesDisjoint(resources.buffers, destination)) return false;
 		Common::ScopedLock lock {cache.m_lock};
 		const auto&      image = cache.GetImage(binding.image_id);
@@ -596,6 +598,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		} else if (rt_pass == 3) {
 			SplitCheck().Before(bindings);
 		}
+#if defined(KYTY_LIVE_TEST)
+		if (GpuTime::Enabled()) {
+			LiveTest::BeforeShader(m_context, buffer, program.shader_hash, false, bindings);
+		}
+#endif
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
 #if defined(ANYPS5_KYTY)
@@ -673,14 +680,25 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 #if defined(ANYPS5_KYTY)
 		const bool gpu_time = GpuTime::Enabled();
 		if (gpu_time) {
+#if defined(KYTY_LIVE_TEST)
+			if (LiveTest::Ordered()) {
+				CheckBarrier(vk_buffer);
+			}
+#endif
 			GpuTime::BeforeWork(buffer);
 		}
+#endif
+#if defined(KYTY_LIVE_TEST)
+		const bool skipped = gpu_time && LiveTest::SkipDispatch(program.shader_hash);
+#else
+		constexpr bool skipped = false;
 #endif
 		constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 		const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 		                                   std::max(input_info.threads_num[1], 1u) *
 		                                   std::max(input_info.threads_num[2], 1u);
-		if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+		if (skipped) {
+		} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 			for (uint32_t z = 0; z < thread_group_z; ++z) {
 				for (uint32_t y = 0; y < thread_group_y; ++y) {
@@ -698,6 +716,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 #if defined(ANYPS5_KYTY)
 		if (gpu_time) {
 			GpuTime::AfterDispatch(buffer, program.shader_hash);
+#if defined(KYTY_LIVE_TEST)
+			LiveTest::AfterShader(m_context, buffer, bindings);
+#endif
 		}
 #endif
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
@@ -965,8 +986,16 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 #if defined(ANYPS5_KYTY)
 	const bool gpu_time = GpuTime::Enabled();
 	if (gpu_time) {
+#if defined(KYTY_LIVE_TEST)
+		if (LiveTest::Ordered()) {
+			CheckBarrier(vk_buffer);
+		}
+#endif
 		GpuTime::BeforeWork(buffer);
 	}
+#endif
+#if defined(KYTY_LIVE_TEST)
+	if (!gpu_time || !LiveTest::SkipDispatch(program.shader_hash))
 #endif
 	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
 #if defined(ANYPS5_KYTY)
@@ -1050,6 +1079,11 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (rt_pass == 1) {
 			RtCheck().Before(bindings);
 		}
+#if defined(KYTY_LIVE_TEST)
+		if (GpuTime::Enabled()) {
+			LiveTest::BeforeShader(m_context, buffer, program.shader_hash, false, bindings);
+		}
+#endif
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
 #if defined(ANYPS5_KYTY)
@@ -1075,13 +1109,24 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 #if defined(ANYPS5_KYTY)
 		const bool gpu_time = GpuTime::Enabled();
 		if (gpu_time) {
+#if defined(KYTY_LIVE_TEST)
+			if (LiveTest::Ordered()) {
+				CheckBarrier(vk_buffer);
+			}
+#endif
 			GpuTime::BeforeWork(buffer);
 		}
+#endif
+#if defined(KYTY_LIVE_TEST)
+		if (!gpu_time || !LiveTest::SkipDispatch(program.shader_hash))
 #endif
 		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 #if defined(ANYPS5_KYTY)
 		if (gpu_time) {
 			GpuTime::AfterDispatch(buffer, program.shader_hash);
+#if defined(KYTY_LIVE_TEST)
+			LiveTest::AfterShader(m_context, buffer, bindings);
+#endif
 		}
 #endif
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);

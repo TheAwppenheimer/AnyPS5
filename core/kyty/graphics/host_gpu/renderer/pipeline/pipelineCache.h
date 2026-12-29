@@ -854,6 +854,9 @@ private:
 	                               const ShaderParams& hs, uint64_t address, bool lookup_only,
 	                               ShaderTessellationInputInfo& tess) KYTY_REQUIRES(m_program_lock);
 	void StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
+#if defined(ANYPS5_KYTY)
+	void DumpStoredVersions() const;
+#endif
 	[[nodiscard]] ModuleMap MapModules() const KYTY_REQUIRES(m_program_lock);
 	bool CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                            const ModuleMap& modules);

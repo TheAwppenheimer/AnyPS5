@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/rayTracingReplay.h"
@@ -109,7 +110,7 @@ void WaveSplitCheck::Refuse(uint64_t hash, const std::string& reason) {
 
 bool WaveSplitCheck::Sample(const ShaderModule& module, const ShaderComputeInputInfo& input_info,
                             const CommandBuffer& buffer) {
-	const auto period = Config::WaveSplitCheckPeriod();
+	const auto period = LiveTest::SplitCheckPeriod(Config::WaveSplitCheckPeriod());
 	if (period == 0 || m_active || !Candidate(input_info)) {
 		return false;
 	}

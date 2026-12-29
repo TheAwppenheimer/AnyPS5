@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "common/alignment.h"
@@ -2049,6 +2050,7 @@ void BufferCache::DrainHostCopies() {
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
+	KYTY_LIVE_WATCH("fill", vaddr, size, value);
 	m_gpu_write_generation++;
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
@@ -2119,6 +2121,8 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
 	m_gpu_write_generation++;
+	KYTY_LIVE_WATCH("dma to", dst_vaddr, size, src_vaddr);
+	KYTY_LIVE_WATCH("dma from", src_vaddr, size, dst_vaddr);
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||
