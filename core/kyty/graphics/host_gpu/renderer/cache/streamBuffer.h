@@ -73,6 +73,7 @@ public:
 	void               Invalidate(uint64_t offset, uint64_t size);
 	void CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
 	              uint64_t destination_offset, uint64_t size);
+	void CopyRegions(CommandBuffer& command, const Buffer& source, std::span<const vk::BufferCopy> regions);
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
 
 	bool   is_deleted   = false;
@@ -122,6 +123,8 @@ public:
 	                                                bool allow_wait = true);
 	void                                        Commit();
 	[[nodiscard]] Download                      MapDownload(uint64_t size, uint64_t alignment);
+	// A command recorded now reads this region: it must not be handed out again before that command is done.
+	void HoldForCurrentTick(uint64_t offset, uint64_t size);
 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
 	[[nodiscard]] std::optional<uint64_t> TryCopy(const void* source, uint64_t size, uint64_t alignment = 0) {
 		return Copy(source, size, alignment);

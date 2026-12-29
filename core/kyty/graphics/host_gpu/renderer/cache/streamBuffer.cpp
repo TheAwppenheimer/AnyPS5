@@ -212,6 +212,37 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, after, 0, nullptr);
 }
 
+void Buffer::CopyRegions(CommandBuffer& command, const Buffer& source,
+                         std::span<const vk::BufferCopy> regions) {
+	if (regions.empty()) {
+		return;
+	}
+	uint64_t source_begin = UINT64_MAX, source_end = 0, begin = UINT64_MAX, end = 0;
+	for (const auto& region: regions) {
+		if (region.size == 0 || region.srcOffset > source.Size() || region.size > source.Size() - region.srcOffset ||
+		    region.dstOffset > Size() || region.size > Size() - region.dstOffset || source.Handle() == Handle()) {
+			EXIT("Buffer: invalid copy region\n");
+		}
+		source_begin = std::min<uint64_t>(source_begin, region.srcOffset);
+		source_end   = std::max<uint64_t>(source_end, region.srcOffset + region.size);
+		begin        = std::min<uint64_t>(begin, region.dstOffset);
+		end          = std::max<uint64_t>(end, region.dstOffset + region.size);
+	}
+	command.EndRendering();
+	const auto                    native   = command.Handle();
+	const vk::BufferMemoryBarrier before[] = {
+	    source.Barrier(source_begin, source_end - source_begin, vk::AccessFlagBits::eMemoryWrite,
+	                   vk::AccessFlagBits::eTransferRead),
+	    Barrier(begin, end - begin, MEMORY_ACCESS, vk::AccessFlagBits::eTransferWrite),
+	};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, before, 0, nullptr);
+	native.copyBuffer(source.Handle(), Handle(), static_cast<uint32_t>(regions.size()), regions.data());
+	const auto after = Barrier(begin, end - begin, vk::AccessFlagBits::eTransferWrite, MEMORY_ACCESS);
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
+}
+
 void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	if (((offset | size) & 3u) != 0) {
 		EXIT("Buffer: fill range must be dword aligned\n");
@@ -325,6 +356,24 @@ StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignme
 	}
 	auto owner = std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size);
 	return {owner.get(), owner->Mapped().data(), 0, std::move(owner)};
+}
+
+void StreamBuffer::HoldForCurrentTick(uint64_t offset, uint64_t size) {
+	const auto tick  = Scheduler().CurrentTick();
+	const auto raise = [&](std::vector<Watch>& watches, size_t count) {
+		for (size_t i = 0; i < count; ++i) {
+			if (watches[i].upper_bound >= offset + size) {
+				watches[i].tick = std::max(watches[i].tick, tick);
+				return;
+			}
+		}
+	};
+	// A region behind the write position is from this lap, one ahead of it from the lap before.
+	if (offset + size <= m_offset) {
+		raise(m_current_watches, m_current_watch_cursor);
+	} else if (m_invalidation_mark.has_value()) {
+		raise(m_previous_watches, *m_invalidation_mark);
+	}
 }
 
 uint64_t StreamBuffer::Copy(const void* source, uint64_t size, uint64_t alignment) {

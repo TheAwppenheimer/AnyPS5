@@ -530,6 +530,72 @@ const char* CheckWriteBackOrder(GraphicContext& graphics, uint64_t address) {
 	return nullptr;
 }
 
+// An image thrown out and loaded again before its write-back arrives, twice in a row.
+const char* CheckReloadBeforeWriteBack(GraphicContext& graphics, uint64_t address) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	auto& buffers = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	constexpr uint64_t Bytes = ImageWords * sizeof(uint32_t);
+	const std::vector<uint32_t> old(ImageWords, FillValue);
+	if (!Libs::LibKernel::Memory::TryWriteBacking(address, old.data(), Bytes)) return "could not write the old bytes";
+	Buffer copied(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, 3 * Bytes);
+	ImageInfo info;
+	info.data.address = address;
+	info.pixel_format = vk::Format::eR32Uint;
+	info.guest_format = Prospero::BufferFormat::k32UInt;
+	info.extent = vk::Extent3D {ImageWords, 1, 1};
+	info.pitch = ImageWords;
+	info.UpdateSize();
+	const auto id = TextureCacheTestAccess::Create(textures, info);
+	const auto write = [&](uint32_t value) {
+		auto& image = textures.GetImage(id);
+		const auto native = scheduler.Current().Handle();
+		image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, native);
+		const vk::ClearColorValue clear {.uint32 = {std::array<uint32_t, 4> {value, 0, 0, 0}}};
+		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		native.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear, 1, &range);
+		textures.MarkGpuWritten(id);
+		return TextureCacheTestAccess::QueueDownload(textures, id);
+	};
+	const auto reload = [&](uint32_t slot) {
+		const auto [buffer, offset] = buffers.ObtainBufferForImage(address, Bytes);
+		copied.CopyFrom(scheduler.Current(), *buffer, offset, slot * Bytes, Bytes);
+	};
+	bool queued = write(ImageValue);
+	reload(0);
+	queued = write(CopyValue) && queued;
+	reload(1);
+	const uint32_t cpu = CpuValue;
+	const bool stored = Libs::LibKernel::Memory::TryWriteBacking(address + 32 * sizeof(uint32_t), &cpu, sizeof(cpu));
+	reload(2);
+	const auto last = scheduler.CurrentTick();
+	scheduler.Wait(last);
+	scheduler.WaitPriorityOperations(last);
+	BufferCacheTestAccess::DiscardGpuWrites(buffers, address, Bytes);
+	if (!queued || !stored) return "the image write-backs were not queued";
+	copied.Invalidate(0, 3 * Bytes);
+	const auto word = [&](uint32_t slot, uint32_t i) {
+		uint32_t value = 0;
+		std::memcpy(&value, copied.Mapped().data() + slot * Bytes + i * sizeof(value), sizeof(value));
+		return value;
+	};
+	std::array<uint32_t, ImageWords> backing {};
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, backing.data(), Bytes)) return "could not read the guest backing";
+	for (uint32_t i = 0; i < ImageWords; ++i) {
+		if (word(0, i) != ImageValue) return "an image loaded before its write-back arrived got the bytes from before it";
+		if (word(1, i) != CopyValue) return "an image loaded after two pending write-backs did not get the newer one";
+		if (i == 32 && (word(2, i) != CpuValue || backing[i] != CpuValue)) return "a pending write-back hid what the game wrote after it";
+		if ((i < 32 || i >= 48) && word(2, i) != CopyValue) return "a game write hid a pending write-back around it";
+		if (i != 32 && backing[i] != CopyValue) return "the second of two write-backs did not reach guest memory";
+	}
+	return nullptr;
+}
+
 const char* CheckWriteBackRefreshesBufferCopy(GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1101,6 +1167,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 	auto failure = CheckWriteBackOrder(graphics, address);
 	if (failure == nullptr) {
 		failure = CheckWriteBackRefreshesBufferCopy(graphics, address + GuestBytes / 4);
+	}
+	if (failure == nullptr) {
+		failure = CheckReloadBeforeWriteBack(graphics, address + GuestBytes / 8 * 3);
 	}
 	if (failure == nullptr) {
 		const auto* linear = CheckPartialBufferCopy(graphics, address + GuestBytes / 2,

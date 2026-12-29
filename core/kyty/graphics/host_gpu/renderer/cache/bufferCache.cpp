@@ -2083,8 +2083,9 @@ bool BufferCache::PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size) {
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
-	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
-	if (owner != nullptr && *owner) {
+	const auto  pending = IsRegionGpuModified(vaddr, size) ? nullptr : m_texture_cache.BeginPendingUpload(vaddr, size);
+	const auto* owner   = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (pending == nullptr && owner != nullptr && *owner) {
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
 			TouchBuffer(buffer);
@@ -2095,14 +2096,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	if (IsRegionGpuModified(vaddr, size)) {
 		return ObtainBuffer(vaddr, size, false, false);
 	}
-	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
-	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
+	const auto upload = UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
+	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
 		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, size) &&
 		    !Libs::LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
 			EXIT("BufferCache: failed to read mapped guest image backing\n");
 		}
 	});
+	if (pending != nullptr) {
+		m_texture_cache.OverlayPendingUpload(*pending, *upload.first, upload.second);
+	}
+	return upload;
 }
 
 void BufferCache::DrainHostCopies() {

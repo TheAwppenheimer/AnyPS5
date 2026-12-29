@@ -46,13 +46,108 @@
 
 namespace Libs::Graphics {
 
+#if defined(ANYPS5_KYTY)
+namespace {
+
+class PooledBytes {
+public:
+	PooledBytes() = default;
+	PooledBytes(std::unique_ptr<uint8_t[]> data, uint64_t capacity)
+	    : m_data(std::move(data)), m_capacity(capacity) {}
+	PooledBytes(PooledBytes&& other) noexcept = default;
+	PooledBytes& operator=(PooledBytes&& other) noexcept {
+		Return();
+		m_data     = std::move(other.m_data);
+		m_capacity = other.m_capacity;
+		return *this;
+	}
+	PooledBytes(const PooledBytes&)            = delete;
+	PooledBytes& operator=(const PooledBytes&) = delete;
+	~PooledBytes() { Return(); }
+
+	[[nodiscard]] uint8_t* Data() const noexcept { return m_data.get(); }
+	explicit operator bool() const noexcept { return m_data != nullptr; }
+
+	static PooledBytes Acquire(uint64_t size);
+
+private:
+	struct Free {
+		std::unique_ptr<uint8_t[]> data;
+		uint64_t                   capacity = 0;
+	};
+	struct Pool {
+		std::mutex        mutex;
+		std::vector<Free> free;
+		uint64_t          bytes = 0;
+	};
+	static constexpr uint64_t MaxPooledBytes = 256ull * 1024 * 1024;
+	static Pool&              Shared() {
+		static Pool pool;
+		return pool;
+	}
+	void Return() noexcept;
+
+	std::unique_ptr<uint8_t[]> m_data;
+	uint64_t                   m_capacity = 0;
+};
+
+PooledBytes PooledBytes::Acquire(uint64_t size) {
+	auto& pool = Shared();
+	{
+		std::scoped_lock lock {pool.mutex};
+		auto             best = pool.free.end();
+		for (auto it = pool.free.begin(); it != pool.free.end(); ++it) {
+			if (it->capacity >= size && (best == pool.free.end() || it->capacity < best->capacity)) {
+				best = it;
+			}
+		}
+		if (best != pool.free.end()) {
+			PooledBytes bytes {std::move(best->data), best->capacity};
+			pool.bytes -= best->capacity;
+			pool.free.erase(best);
+			return bytes;
+		}
+	}
+	return {std::make_unique_for_overwrite<uint8_t[]>(size), size};
+}
+
+void PooledBytes::Return() noexcept {
+	if (!m_data) {
+		return;
+	}
+	auto&            pool = Shared();
+	std::scoped_lock lock {pool.mutex};
+	pool.bytes += m_capacity;
+	pool.free.push_back({std::move(m_data), m_capacity});
+	while (pool.bytes > MaxPooledBytes) {
+		const auto smallest = std::ranges::min_element(pool.free, {}, &Free::capacity);
+		pool.bytes -= smallest->capacity;
+		pool.free.erase(smallest);
+	}
+}
+
+}
+#endif
+
 struct TextureCache::WriteBack {
 	WriteBack(GuestRange range, uint64_t tick): range(range), tick(tick) {}
 
 	const GuestRange range;
 	const uint64_t tick;
+	StreamBuffer::Download download {};
 	Common::AnnotatedMutex publication_mutex;
 	RangeSet superseded KYTY_GUARDED_BY(publication_mutex);
+#if defined(ANYPS5_KYTY)
+	PooledBytes snapshot KYTY_GUARDED_BY(publication_mutex);   // the guest bytes when the read-back was recorded
+#endif
+};
+
+struct TextureCache::PendingUpload {
+	struct Part {
+		std::shared_ptr<WriteBack>  write_back;
+		std::vector<vk::BufferCopy> regions;   // dstOffset counts from the start of the upload
+	};
+	std::vector<Part> parts;
 };
 
 namespace {
@@ -3402,93 +3497,17 @@ static bool CompareWriteBackEnabled() {
 
 namespace {
 
-class PooledBytes {
-public:
-	PooledBytes() = default;
-	PooledBytes(std::unique_ptr<uint8_t[]> data, uint64_t capacity)
-	    : m_data(std::move(data)), m_capacity(capacity) {}
-	PooledBytes(PooledBytes&& other) noexcept = default;
-	PooledBytes& operator=(PooledBytes&& other) noexcept {
-		Return();
-		m_data     = std::move(other.m_data);
-		m_capacity = other.m_capacity;
-		return *this;
-	}
-	PooledBytes(const PooledBytes&)            = delete;
-	PooledBytes& operator=(const PooledBytes&) = delete;
-	~PooledBytes() { Return(); }
-
-	[[nodiscard]] uint8_t* Data() const noexcept { return m_data.get(); }
-	explicit operator bool() const noexcept { return m_data != nullptr; }
-
-	static PooledBytes Acquire(uint64_t size);
-
-private:
-	struct Free {
-		std::unique_ptr<uint8_t[]> data;
-		uint64_t                   capacity = 0;
-	};
-	struct Pool {
-		std::mutex        mutex;
-		std::vector<Free> free;
-		uint64_t          bytes = 0;
-	};
-	static constexpr uint64_t MaxPooledBytes = 256ull * 1024 * 1024;
-	static Pool&              Shared() {
-		static Pool pool;
-		return pool;
-	}
-	void Return() noexcept;
-
-	std::unique_ptr<uint8_t[]> m_data;
-	uint64_t                   m_capacity = 0;
-};
-
-PooledBytes PooledBytes::Acquire(uint64_t size) {
-	auto& pool = Shared();
-	{
-		std::scoped_lock lock {pool.mutex};
-		auto             best = pool.free.end();
-		for (auto it = pool.free.begin(); it != pool.free.end(); ++it) {
-			if (it->capacity >= size && (best == pool.free.end() || it->capacity < best->capacity)) {
-				best = it;
-			}
-		}
-		if (best != pool.free.end()) {
-			PooledBytes bytes {std::move(best->data), best->capacity};
-			pool.bytes -= best->capacity;
-			pool.free.erase(best);
-			return bytes;
-		}
-	}
-	return {std::make_unique_for_overwrite<uint8_t[]>(size), size};
-}
-
-void PooledBytes::Return() noexcept {
-	if (!m_data) {
-		return;
-	}
-	auto&            pool = Shared();
-	std::scoped_lock lock {pool.mutex};
-	pool.bytes += m_capacity;
-	pool.free.push_back({std::move(m_data), m_capacity});
-	while (pool.bytes > MaxPooledBytes) {
-		const auto smallest = std::ranges::min_element(pool.free, {}, &Free::capacity);
-		pool.bytes -= smallest->capacity;
-		pool.free.erase(smallest);
-	}
-}
-
 void WriteBackChanged(uint64_t address, const uint8_t* result, const uint8_t* snapshot,
-                      uint64_t size, RangeSet& written) {
+                      uint64_t size, RangeSet& written, const auto& published) {
 	const auto current = PooledBytes::Acquire(size);
 	if (!LibKernel::Memory::TryReadBacking(address, current.Data(), size)) {
 		return;
 	}
 	const auto counts = CompareWriteBack(
 	    address, result, snapshot, current.Data(), size,
-	    [&written](uint64_t at, const uint8_t* data, uint64_t bytes) {
+	    [&written, &published](uint64_t at, const uint8_t* data, uint64_t bytes) {
 		    LibKernel::Memory::WriteBacking(at, data, bytes);
+		    published(at, data, bytes);
 		    AddWrittenPages(written, at, bytes);
 	    });
 	if (counts.kept != 0) {
@@ -3518,11 +3537,12 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
 	}
+	auto write_back = std::make_shared<WriteBack>(range, m_scheduler.CurrentTick());
 #if defined(ANYPS5_KYTY)
-	PooledBytes snapshot;
 	if (CompareWriteBackEnabled()) {
-		snapshot = PooledBytes::Acquire(range.size);
-		std::memcpy(snapshot.Data(), download.mapped, range.size);
+		Common::ScopedLock publication_lock {write_back->publication_mutex};
+		write_back->snapshot = PooledBytes::Acquire(range.size);
+		std::memcpy(write_back->snapshot.Data(), download.mapped, range.size);
 	}
 #endif
 	download.buffer->Flush(download.offset, range.size);
@@ -3543,7 +3563,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
-	auto write_back = std::make_shared<WriteBack>(range, m_scheduler.CurrentTick());
+	write_back->download = std::move(download);
 	{
 		Common::ScopedLock write_back_lock {m_write_back_mutex};
 		m_write_backs.push_back(write_back);
@@ -3552,15 +3572,24 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
 	m_scheduler.DeferPriorityOperation(
-	    [this, download = std::move(download), write_back = std::move(write_back),
-	     trapped = m_readback_storage_images
-#if defined(ANYPS5_KYTY)
-	     , snapshot = std::move(snapshot)
-#endif
-	] {
-		    const auto range = write_back->range;
+	    [this, write_back = std::move(write_back), trapped = m_readback_storage_images] {
+		    const auto  range    = write_back->range;
+		    const auto& download = write_back->download;
 		    download.buffer->Invalidate(download.offset, range.size);
 		    RangeSet written;
+#if defined(ANYPS5_KYTY)
+		    // The same image read back again since then took its snapshot before these bytes arrived. Without them it
+		    // would mistake this write for one of the game's and drop its own newer data.
+		    const auto later     = LaterWriteBacks(*write_back);
+		    const auto published = [&later, &range](uint64_t at, const uint8_t* data, uint64_t bytes) {
+			    for (const auto& other: later) {
+				    Common::ScopedLock other_lock {other->publication_mutex};
+				    if (other->snapshot) {
+					    std::memcpy(other->snapshot.Data() + (at - range.address), data, bytes);
+				    }
+			    }
+		    };
+#endif
 		    {
 			    Common::ScopedLock publication_lock {write_back->publication_mutex};
 			    uint64_t cursor = range.address;
@@ -3571,8 +3600,9 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 				    const auto offset = cursor - range.address;
 				    const auto size = end - cursor;
 #if defined(ANYPS5_KYTY)
-				    if (snapshot) {
-					    WriteBackChanged(cursor, download.mapped + offset, snapshot.Data() + offset, size, written);
+				    if (write_back->snapshot) {
+					    WriteBackChanged(cursor, download.mapped + offset, write_back->snapshot.Data() + offset, size,
+					                     written, published);
 					    return;
 				    }
 #endif
@@ -3596,6 +3626,121 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	    },
 	    range.address, range.size);
 	return true;
+}
+
+#if defined(ANYPS5_KYTY)
+std::vector<std::shared_ptr<TextureCache::WriteBack>> TextureCache::LaterWriteBacks(const WriteBack& first) {
+	std::vector<std::shared_ptr<WriteBack>> later;
+	Common::ScopedLock                      write_back_lock {m_write_back_mutex};
+	bool                                    after = false;
+	for (const auto& write_back: m_write_backs) {
+		if (write_back.get() == &first) {
+			after = true;
+		} else if (after && write_back->range.address == first.range.address && write_back->range.size == first.range.size) {
+			later.push_back(write_back);
+		}
+	}
+	return later;
+}
+
+static bool PendingUploadsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_UPLOAD_PENDING_WRITE_BACKS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+#endif
+
+[[gnu::noinline]] std::shared_ptr<TextureCache::PendingUpload> TextureCache::BeginPendingUpload(uint64_t address,
+                                                                                               uint64_t size) {
+#if defined(ANYPS5_KYTY)
+	if (!PendingUploadsEnabled()) {
+		return nullptr;
+	}
+	const auto                              end = address + size;
+	std::vector<std::shared_ptr<WriteBack>> overlaps;
+	{
+		Common::ScopedLock write_back_lock {m_write_back_mutex};
+		for (const auto& write_back: m_write_backs) {
+			if (address < write_back->range.End() && write_back->range.address < end) {
+				overlaps.push_back(write_back);
+			}
+		}
+	}
+	if (overlaps.empty()) {
+		return nullptr;
+	}
+	auto       pending = std::make_shared<PendingUpload>();
+	const auto current = PooledBytes::Acquire(size);
+	for (const auto& write_back: overlaps) {
+		const auto         first = std::max(address, write_back->range.address);
+		const auto         last  = std::min(end, write_back->range.End());
+		Common::ScopedLock publication_lock {write_back->publication_mutex};
+		if (write_back->snapshot && !LibKernel::Memory::TryReadBacking(first, current.Data(), last - first)) {
+			continue;
+		}
+		PendingUpload::Part part {write_back, {}};
+		const auto          add = [&](uint64_t from, uint64_t bytes) {
+			const auto source = write_back->download.offset + (from - write_back->range.address);
+			const auto target = from - address;
+			if (!part.regions.empty() && part.regions.back().srcOffset + part.regions.back().size == source) {
+				part.regions.back().size += bytes;
+			} else {
+				part.regions.push_back({source, target, bytes});
+			}
+		};
+		const auto take = [&](uint64_t from, uint64_t to) {
+			constexpr uint64_t Chunk = 64;
+			while (from < to) {
+				const auto bytes = std::min(to, Common::AlignDown(from, Chunk) + Chunk) - from;
+				// Bytes the game wrote since the read-back was recorded are newer than the image: they stay.
+				if (!write_back->snapshot || std::memcmp(current.Data() + (from - first),
+				        write_back->snapshot.Data() + (from - write_back->range.address), bytes) == 0) {
+					add(from, bytes);
+				}
+				from += bytes;
+			}
+		};
+		auto cursor = first;
+		write_back->superseded.ForEach([&](uint64_t begin, uint64_t finish) {
+			if (finish <= cursor || begin >= last) {
+				return;
+			}
+			if (begin > cursor) {
+				take(cursor, begin);
+			}
+			cursor = std::min(finish, last);
+		});
+		take(cursor, last);
+		if (!part.regions.empty()) {
+			pending->parts.push_back(std::move(part));
+		}
+	}
+	return pending->parts.empty() ? nullptr : pending;
+#else
+	(void)address;
+	(void)size;
+	return nullptr;
+#endif
+}
+
+[[gnu::noinline]] void TextureCache::OverlayPendingUpload(const PendingUpload& pending, Buffer& target,
+                                                          uint64_t target_offset) {
+	auto& downloads = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
+	for (const auto& part: pending.parts) {
+		auto regions = part.regions;
+		for (auto& region: regions) {
+			region.dstOffset += target_offset;
+		}
+		const auto& download = part.write_back->download;
+		target.CopyRegions(m_scheduler.Current(), *download.buffer, regions);
+		if (download.owner == nullptr) {
+			downloads.HoldForCurrentTick(download.offset, part.write_back->range.size);
+		} else {
+			m_scheduler.DeferHostOperation([hold = part.write_back]() mutable { hold.reset(); });
+		}
+	}
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {

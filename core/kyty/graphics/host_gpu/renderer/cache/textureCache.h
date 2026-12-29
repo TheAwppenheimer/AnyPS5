@@ -108,6 +108,11 @@ public:
 	[[nodiscard]] bool StorageReadbackEnabled() const { return m_readback_storage_images; }
 	[[nodiscard]] bool WriteBackImages();
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
+	// Image data on its way to guest memory: an upload that reads the memory before it arrives would get the bytes
+	// from before the image. Begin finds the parts still to come, Overlay copies them over an upload of the range.
+	struct PendingUpload;
+	[[nodiscard]] std::shared_ptr<PendingUpload> BeginPendingUpload(uint64_t address, uint64_t size);
+	void OverlayPendingUpload(const PendingUpload& pending, Buffer& target, uint64_t target_offset);
 	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] uint64_t ImagesEpoch() const {
 		return Image::StateEpoch() + m_image_set_epoch + m_meta_epoch.load(std::memory_order_relaxed) +
@@ -223,6 +228,9 @@ private:
 	};
 
 	struct WriteBack;
+#if defined(ANYPS5_KYTY)
+	[[nodiscard]] std::vector<std::shared_ptr<WriteBack>> LaterWriteBacks(const WriteBack& first);
+#endif
 
 	struct BucketEntry {
 		uint64_t address;
