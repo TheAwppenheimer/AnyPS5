@@ -629,6 +629,51 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	return true;
 }
 
+// A key times the record size can only reach the bytes between two records once it wraps around at 2^32, so a probe there
+// finds parts of two descriptors. Such a probe reads as an empty descriptor.
+[[gnu::noinline]] bool ReadRecordDescriptor(const ShaderBufferResource& table,
+                                            const DescriptorSource::IndirectDescriptor& indirect, uint64_t record_offset,
+                                            uint64_t base, uint64_t size, uint64_t offset, const SrtRuntime& runtime,
+                                            std::span<uint32_t> words) {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_PROBE_WHOLE_RECORDS");
+		return value == nullptr || value[0] != '0';
+	}();
+	const auto record_bytes = indirect.table_maximum ? 0u : indirect.table_stride;
+	if (on && words.size() == 4u && record_bytes != 0u && table.Stride() == record_bytes &&
+	    offset % record_bytes != record_offset % record_bytes) {
+		std::ranges::fill(words, 0u);
+		return true;
+	}
+	return ReadScalarTable(base, size, offset, runtime, words);
+}
+
+// The buffers of a table are numbered in the order they are found, which changes with what the game has loaded. The number
+// of a buffer whose format differs from the others is part of the module, so each order made its own. Numbered by format
+// first, the order they were found in no longer matters.
+[[gnu::noinline]] void GroupTableBuffers(const ResourcePlan& program, std::vector<DescriptorValue>& descriptors,
+                                         size_t children_begin, std::span<uint32_t> mapping) {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_GROUP_TABLE_BUFFERS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!on || program.stage != ShaderType::Compute) return;
+	const auto children = std::span(descriptors).subspan(children_begin);
+	const auto key      = [](const DescriptorValue& value) { return value.dwords[3] & 0x7ffffu; };
+	if (std::ranges::is_sorted(children, std::ranges::greater {}, key)) return;
+	std::vector<uint32_t> order(children.size());
+	for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+	std::ranges::stable_sort(order, std::ranges::greater {}, [&](uint32_t i) { return key(children[i]); });
+	std::vector<DescriptorValue> sorted(children.size());
+	std::vector<uint32_t>        ordinals(children.size() + 1u);
+	for (uint32_t i = 0; i < order.size(); ++i) {
+		sorted[i]               = children[order[i]];
+		ordinals[order[i] + 1u] = i + 1u;
+	}
+	std::ranges::copy(sorted, children.begin());
+	for (auto& ordinal: mapping) ordinal = ordinals[ordinal];
+}
+
 template <typename Specialization, typename Normalize>
 bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
                                    uint32_t source_index,
@@ -1088,8 +1133,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 							return read_failed("child descriptor read", word, child, pointer_base,
 							    uint64_t {child} * pointer->stride + pointer->offset, descriptor_bytes);
 					} else if (!image_heap) {
-						if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
-						                     std::span(candidate.dwords).first(read_dwords))) return false;
+						if (!ReadRecordDescriptor(table, indirect, scalar_buffer_offset(indirect.table_offset),
+						                          table_base, table_size, table_offset, runtime,
+						                          std::span(candidate.dwords).first(read_dwords))) return false;
 					} else {
 						const auto table_word = table_offset / 4u;
 						std::copy_n(heap_words.begin() + table_word,
@@ -1113,6 +1159,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				snapshot.flattened_srt[mapping_offset] =
 				    static_cast<uint32_t>(snapshot.flattened_srt.size() - mapping_offset - 1u);
 #if defined(ANYPS5_KYTY)
+				if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+					GroupTableBuffers(program, descriptors, children_begin,
+					                  std::span(snapshot.flattened_srt).subspan(mapping_offset + 1u));
+				}
 				if (g_stable_indirect_layouts.load(std::memory_order_relaxed)) {
 					const auto used = snapshot.flattened_srt.size() - mapping_offset - 1u;
 					snapshot.flattened_srt.resize(mapping_offset + 1u + std::bit_ceil(std::max<size_t>(used, 1u)), 0u);
