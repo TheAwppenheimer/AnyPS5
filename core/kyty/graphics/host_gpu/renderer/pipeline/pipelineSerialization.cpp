@@ -248,7 +248,7 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 }
 
 void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
-	if (!m_store) {
+	if (!m_store || m_stored_pipelines.erase(GraphicsPipelineKeyHash {}(key)) != 0) {
 		return;
 	}
 	Writer record;

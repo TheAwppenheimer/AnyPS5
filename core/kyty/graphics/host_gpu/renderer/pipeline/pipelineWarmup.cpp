@@ -89,25 +89,48 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	const auto modules = MapModules();
 #if defined(ANYPS5_KYTY)
 	DumpStoredVersions();
+	ChooseStartSet(modules);
+	size_t left_out = 0;
 	const bool shared = WarmUpSharedCache(m_graphics);
 	const bool lookup = driver_cache_restored && !shared && m_graphics.pipeline_cache_lookup_enabled;
 	std::vector<std::function<void(vk::PipelineCache)>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
-		jobs.emplace_back([this, &modules, &node](vk::PipelineCache cache) {
-			std::array<const ShaderModule*, 4> stages {};
-			for (size_t i = 0; i < stages.size(); i++) {
-				const auto found = modules.find(node.first.stage_ids[i]);
-				if (found == modules.end()) {
-					return;
-				}
-				stages[i] = found->second;
-			}
-			CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache);
-		});
+		std::array<const ShaderModule*, 4> stages {};
+		bool                               known = true;
+		for (size_t i = 0; i < stages.size() && known; i++) {
+			const auto found = modules.find(node.first.stage_ids[i]);
+			known            = found != modules.end();
+			stages[i]        = known ? found->second : nullptr;
+		}
+		if (!known) {
+			continue;
+		}
+		const auto at_start = StoredPipelineAtStart(stages, driver_cache_restored);
+		if (at_start != AtStart::Create) {
+			m_stored_pipelines.insert(GraphicsPipelineKeyHash {}(node.first));
+			left_out++;
+		}
+		if (at_start != AtStart::Skip) {
+			jobs.emplace_back([this, stages, at_start, &node](vk::PipelineCache cache) {
+				CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache);
+				if (at_start == AtStart::Compile) DestroyPipeline(m_graphics, node.second);
+			});
+		}
 	}
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
+			const auto at_start = StoredPipelineAtStart({&module, 1}, driver_cache_restored);
+			if (at_start != AtStart::Create) left_out++;
+			if (at_start == AtStart::Skip) continue;
+			if (at_start == AtStart::Compile) {
+				jobs.emplace_back([this, module](vk::PipelineCache cache) {
+					Pipeline pipeline;
+					CreatePipelineInternal(m_graphics, pipeline, *module, cache);
+					DestroyPipeline(m_graphics, pipeline);
+				});
+				continue;
+			}
 			module->pipeline_requested = true;
 			auto& pipeline = m_compute_pipelines[module->id];
 			if (!lookup || !FindComputePipeline(m_graphics, pipeline, *module, m_driver_cache)) {
@@ -194,6 +217,12 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 	                                                          start)
 	        .count()));
+#if defined(ANYPS5_KYTY)
+	if (left_out != 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Shader cache: {} more pipelines of the store wait for their first use, to save card memory\n", left_out));
+	}
+#endif
 }
 
 #if defined(ANYPS5_KYTY)

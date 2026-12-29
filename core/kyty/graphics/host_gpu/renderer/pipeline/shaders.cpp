@@ -964,11 +964,15 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 	    pipeline.pipeline != nullptr) {
 		return true;
 	}
+	DestroyPipeline(graphics, pipeline);
+	return false;
+}
+
+void DestroyPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline) {
 	graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
 	graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 	graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 	pipeline = {};
-	return false;
 }
 
 }

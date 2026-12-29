@@ -295,10 +295,12 @@ struct PipelineCache::UseOrder {
 	static constexpr uintmax_t        MaxSize = 4u << 20u;
 
 	std::unordered_map<uint64_t, uint32_t> rank;
+	std::unordered_map<uint64_t, uint32_t> pipeline_rank;
 
 	std::filesystem::path        path;
 	std::mutex                   mutex;
 	std::unordered_set<uint64_t> noted;
+	std::unordered_set<uint64_t> noted_pipelines;
 	std::string                  pending;
 	bool                         session_started = false;
 	std::mutex                   mapped_mutex;
@@ -332,26 +334,138 @@ void PipelineCache::UseOrderDeleter::operator()(UseOrder* order) const {
 	delete order;
 }
 
-void PipelineCache::OpenUseOrder(const std::filesystem::path& path) {
+namespace {
+
+// Of the modules a pipeline is made of: pipelines that only differ in their fixed state count as one.
+uint64_t PipelineUseId(std::span<const ShaderModule* const> stages) {
+	std::array<uint64_t, 4> ids {};
+	for (size_t i = 0; i < stages.size() && i < ids.size(); i++) {
+		ids[i] = stages[i] != nullptr ? stages[i]->id : 0u;
+	}
+	return XXH3_64bits_withSeed(ids.data(), sizeof(ids), stages.size());
+}
+
+// KYTY_PIPELINES_AT_START: "all" or how many. Without it all are created on cards with 14 GiB or more.
+size_t PipelinesAtStart(const GraphicContext& graphics) {
+	if (const char* value = std::getenv("KYTY_PIPELINES_AT_START"); value != nullptr && value[0] != 0) {
+		uint64_t count = 0;
+		return ParseNumber(value, count) ? static_cast<size_t>(count) : SIZE_MAX;
+	}
+	const auto& properties = graphics.physical_device_memory_properties;
+	uint64_t    card       = 0;
+	for (uint32_t heap = 0; heap < properties.memoryHeapCount; heap++) {
+		if (properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			card = std::max<uint64_t>(card, properties.memoryHeaps[heap].size);
+		}
+	}
+	return card < (uint64_t {14} << 30u) ? 4000u : SIZE_MAX;
+}
+
+}
+
+PipelineCache::AtStart PipelineCache::ManifestPipelineAtStart(std::span<const ShaderModule* const> stages) const {
+	if (m_start_set.all) return AtStart::Create;
+	const auto id = PipelineUseId(stages);
+	return m_start_set.pipelines.contains(id) ? AtStart::Create
+	       : m_start_set.compiled.contains(id) ? AtStart::Skip
+	                                           : AtStart::Compile;
+}
+
+PipelineCache::AtStart PipelineCache::StoredPipelineAtStart(std::span<const ShaderModule* const> stages,
+                                                            bool driver_cache_restored) {
+	if (m_start_set.all) return AtStart::Create;
+	const auto id = PipelineUseId(stages);
+	if (m_start_set.pipelines.contains(id)) return AtStart::Create;
+	m_start_set.compiled.insert(id);
+	return driver_cache_restored ? AtStart::Skip : AtStart::Compile;
+}
+
+void PipelineCache::ChooseStartSet(const ModuleMap& modules) {
+	const auto limit = PipelinesAtStart(m_graphics);
+	if (limit == SIZE_MAX) {
+		return;
+	}
+	OpenUseOrder();
+	if (m_use_order == nullptr) {
+		return;
+	}
+	auto& chosen = m_start_set.pipelines;
+	for (const auto& [id, rank]: m_use_order->pipeline_rank) {
+		if (rank < limit) chosen.insert(id);
+	}
+	// Sessions of older versions only noted shaders, so the rest goes to the pipelines of the shaders used last.
+	std::vector<std::pair<uint32_t, uint64_t>> others;
+	const auto add = [&](std::span<const ShaderModule* const> stages) {
+		uint32_t rank = 0;
+		for (const auto* stage: stages) {
+			if (stage != nullptr) rank = std::max(rank, UseRank(stage->info.shader_hash));
+		}
+		if (rank < MappedRank) others.emplace_back(rank, PipelineUseId(stages));
+	};
+	for (const auto& key: m_graphics_pipelines | std::views::keys) {
+		std::array<const ShaderModule*, 4> stages {};
+		bool                               known = true;
+		for (size_t i = 0; i < stages.size(); i++) {
+			const auto found = modules.find(key.stage_ids[i]);
+			known            = known && found != modules.end();
+			stages[i]        = known ? found->second : nullptr;
+		}
+		if (known) add(stages);
+	}
+	for (const auto* module: modules | std::views::values) {
+		if (module != nullptr && module->info.stage == ShaderType::Compute) add({&module, 1});
+	}
+	std::ranges::sort(others);
+	for (const auto& [rank, id]: others) {
+		if (chosen.size() >= limit) break;
+		chosen.insert(id);
+	}
+	m_start_set.all = chosen.empty();
+}
+
+void PipelineCache::OpenUseOrder() {
+	const auto title = PipelineCacheTitleId();
+	if (m_use_order != nullptr || title.empty()) {
+		return;
+	}
+	std::string version;
+	Loader::SystemContentParamSfoGetString("APP_VER", &version);
+	ReadUseOrder(std::filesystem::path("_PipelineCache") /
+	             (SafeFileName(version.empty() ? title : title + "_" + version) + ".use"));
+}
+
+void PipelineCache::ReadUseOrder(const std::filesystem::path& path) {
 	m_use_order.reset(new UseOrder());
 	auto& order = *m_use_order;
 	order.path  = path;
-	std::vector<std::vector<uint64_t>> sessions;
-	const auto                         bytes = ReadFile(path);
+	struct Session {
+		std::vector<uint64_t> programs;
+		std::vector<uint64_t> pipelines;
+	};
+	std::vector<Session> sessions;
+	const auto           bytes = ReadFile(path);
 	const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 	for (const auto line: Split(text, '\n')) {
 		if (line == "S") {
 			sessions.emplace_back();
 		} else if (uint64_t hash = 0;
 		           !sessions.empty() && line.size() == 16 && ParseNumber(line, hash, 16)) {
-			sessions.back().push_back(hash);
+			sessions.back().programs.push_back(hash);
+		} else if (!sessions.empty() && line.size() == 17 && line[0] == 'P' && ParseNumber(line.substr(1), hash, 16)) {
+			sessions.back().pipelines.push_back(hash);
 		}
 	}
 	std::vector<uint64_t> programs;
+	std::vector<uint64_t> pipelines;
 	for (const auto& session: sessions | std::views::reverse) {
-		for (const auto hash: session) {
+		for (const auto hash: session.programs) {
 			if (order.rank.try_emplace(hash, static_cast<uint32_t>(programs.size())).second) {
 				programs.push_back(hash);
+			}
+		}
+		for (const auto id: session.pipelines) {
+			if (order.pipeline_rank.try_emplace(id, static_cast<uint32_t>(pipelines.size())).second) {
+				pipelines.push_back(id);
 			}
 		}
 	}
@@ -359,6 +473,9 @@ void PipelineCache::OpenUseOrder(const std::filesystem::path& path) {
 		std::string out = fmt::format("{}\nS\n", UseOrder::Header);
 		for (const auto hash: programs) {
 			out += fmt::format("{:016x}\n", hash);
+		}
+		for (const auto id: pipelines) {
+			out += fmt::format("P{:016x}\n", id);
 		}
 		auto temporary = path;
 		temporary += ".tmp";
@@ -393,7 +510,11 @@ void PipelineCache::NoteUse(Pipeline& pipeline, std::span<const ShaderModule* co
 		return;
 	}
 	auto&            order = *m_use_order;
+	const auto       id    = PipelineUseId(stages);
 	std::scoped_lock lock(order.mutex);
+	if (order.noted_pipelines.insert(id).second) {
+		order.pending += fmt::format("P{:016x}\n", id);
+	}
 	for (const auto* stage: stages) {
 		if (stage != nullptr && order.noted.insert(stage->info.shader_hash).second) {
 			order.pending += fmt::format("{:016x}\n", stage->info.shader_hash);
@@ -473,7 +594,7 @@ void PipelineCache::OpenManifest() {
 	Loader::SystemContentParamSfoGetString("APP_VER", &version);
 	const auto stem = SafeFileName(version.empty() ? title : title + "_" + version);
 	const auto name = stem + ".kpm";
-	OpenUseOrder(std::filesystem::path("_PipelineCache") / (stem + ".use"));
+	OpenUseOrder();
 	std::vector<std::filesystem::path> folders;
 	std::filesystem::path              assets;
 	if (const char* base = SDL_GetBasePath(); base != nullptr) {
@@ -2691,6 +2812,25 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
 	for (size_t i = 0; i < stages.size(); i++) {
 		key.stage_ids[i] = stages[i] != nullptr ? stages[i]->id : 0u;
 	}
+	const auto at_start = ManifestPipelineAtStart(stages);
+	if (at_start == AtStart::Skip) {
+		std::scoped_lock lock(state.mutex);
+		state.pipelines_known++;
+		return;
+	}
+	if (at_start == AtStart::Compile) {
+		const auto started  = std::chrono::steady_clock::now();
+		const auto what     = fmt::format("pipeline of {:016x}", stages[0]->info.shader_hash);
+		const bool compiled = RunDroppable(state.dropped, record.from_assets, stages[0]->info.shader_hash, 0, what, [&] {
+			Pipeline pipeline;
+			CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+			DestroyPipeline(m_graphics, pipeline);
+		});
+		NoteCreatedPipeline(started);
+		std::scoped_lock lock(state.mutex);
+		(compiled ? state.pipelines : state.pipelines_failed)++;
+		return;
+	}
 	{
 		std::scoped_lock lock(m_async_mutex);
 		if (!m_claimed_graphics.insert(key).second) {
@@ -2734,6 +2874,22 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
 }
 
 void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bool from_assets) {
+	const ShaderModule* const stages[] = {&module};
+	const auto                at_start = ManifestPipelineAtStart(stages);
+	if (at_start == AtStart::Skip) {
+		return;
+	}
+	if (at_start == AtStart::Compile) {
+		const auto started = std::chrono::steady_clock::now();
+		const auto what    = fmt::format("compute pipeline {:016x}", module.info.shader_hash);
+		RunDroppable(m_manifest->dropped, from_assets, module.info.shader_hash, 0, what, [&] {
+			Pipeline pipeline;
+			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+			DestroyPipeline(m_graphics, pipeline);
+		});
+		NoteCreatedPipeline(started);
+		return;
+	}
 #if defined(ANYPS5_KYTY)
 	std::atomic_ref<bool>(module.pipeline_requested).store(true, std::memory_order_relaxed);
 #endif

@@ -920,11 +920,27 @@ private:
 		void operator()(UseOrder* order) const;
 	};
 	std::unique_ptr<UseOrder, UseOrderDeleter> m_use_order;
-	void OpenUseOrder(const std::filesystem::path& path);
+	void OpenUseOrder();
+	void ReadUseOrder(const std::filesystem::path& path);
 	void NoteUse(Pipeline& pipeline, std::span<const ShaderModule* const> stages);
 	static constexpr uint32_t NoRank     = UINT32_MAX;
 	static constexpr uint32_t MappedRank = NoRank - 1;
 	[[nodiscard]] uint32_t    UseRank(uint64_t program_hash) const;
+
+	// The pipelines created at start. Each takes some 200 KiB of card memory, and the store keeps every version of every shader the game ever
+	// used, so on cards with little memory only the ones used last are created. The others wait for their first draw or dispatch, which takes
+	// a few milliseconds with the driver's cache; those the cache may lack are compiled at start and dropped at once.
+	struct StartSet {
+		bool                         all = true;
+		std::unordered_set<uint64_t> pipelines;
+		std::unordered_set<uint64_t> compiled; // of the store, not created at start
+	};
+	enum class AtStart : uint8_t { Create, Compile, Skip };
+	StartSet                     m_start_set;
+	std::unordered_set<uint64_t> m_stored_pipelines; // graphics pipelines of the store that were not created at start
+	void ChooseStartSet(const ModuleMap& modules);
+	[[nodiscard]] AtStart ManifestPipelineAtStart(std::span<const ShaderModule* const> stages) const;
+	[[nodiscard]] AtStart StoredPipelineAtStart(std::span<const ShaderModule* const> stages, bool driver_cache_restored);
 };
 
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native = true);
@@ -947,6 +963,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
                                  bool lookup, std::chrono::nanoseconds* driver_time = nullptr);
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                          const ShaderModule& module, vk::PipelineCache cache);
+void DestroyPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline);
 struct DriverCreations {
 	uint32_t running = 0;
 	uint32_t slow    = 0;
