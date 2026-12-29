@@ -598,11 +598,24 @@ uint64_t UnreportedMappedPrefix(uint64_t start, uint64_t end) {
 	return ReadablePrefix(start, std::min(end, state.arena_end));
 }
 
+#ifdef _WIN32
+// Whether the host page can be read. One question answers for all pages like it, so cursor moves to the last of those.
+[[gnu::noinline]] static bool AnyReadable(uint64_t& cursor, uint64_t) {
+	MEMORY_BASIC_INFORMATION memory {};
+	if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cursor)), &memory, sizeof(memory)) != sizeof(memory)) return false;
+	if (HostReadable(memory)) return true;
+	cursor = std::max<uint64_t>(cursor, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize - 1u);
+	return false;
+}
+#else
+static bool AnyReadable(uint64_t cursor, uint64_t end) { return ReadablePrefix(cursor, end) != 0; }
+#endif
+
 bool AnyUnreportedMapped(uint64_t start, uint64_t end) {
 	const auto& state = State();
 	end = std::min(end, state.arena_end);
 	for (auto cursor = std::max(start, state.arena_start); cursor < end; cursor = (cursor | HostPageMask) + 1u) {
-		if (ReadablePrefix(cursor, end) != 0) return true;
+		if (AnyReadable(cursor, end)) return true;
 	}
 	return false;
 }
@@ -837,13 +850,21 @@ bool InGuestSpace(uint64_t vaddr, uint64_t size) {
 	return ValidRange(vaddr, size) && ViewEnabled() && vaddr < State().guest_bytes && size <= State().guest_bytes - vaddr;
 }
 
+// Moves page to the last of the pages without an entry that follow it, and returns where the question about them ends.
+[[gnu::noinline]] static uint64_t UnreportedEnd(uint64_t& page, uint64_t end) {
+	const auto& pages = Pages();
+	while (page + PageSize < end && pages.Load((page + PageSize) >> PageBits) == 0) page += PageSize;
+	return std::min(page + PageSize, (end + HostPageMask) & ~HostPageMask);
+}
+
 bool OverlapsPrivate(uint64_t vaddr, uint64_t size) {
 	const auto& pages = Pages();
 	const auto end = vaddr + size;
 	for (auto page = vaddr & ~PageMask; page < end; page += PageSize) {
 		const auto entry = pages.Load(page >> PageBits);
 		if (entry == PrivateEntry) return true;
-		if (entry == 0 && AnyUnreportedMapped(std::max(page, vaddr & ~HostPageMask), std::min(page + PageSize, (end + HostPageMask) & ~HostPageMask))) return true;
+		const auto first = std::max(page, vaddr & ~HostPageMask);
+		if (entry == 0 && AnyUnreportedMapped(first, UnreportedEnd(page, end))) return true;
 	}
 	return false;
 }

@@ -15,7 +15,7 @@ struct TestVulkanDevice {
 	vk::detail::DynamicLoader loader;
 	Libs::Graphics::GraphicContext graphics;
 
-	const char* Initialize(bool require_tiling = false) {
+	const char* Initialize(bool require_tiling = false, bool readback_queue = false) {
 		if (!loader.success()) {
 			return "Vulkan loader unavailable";
 		}
@@ -36,7 +36,7 @@ struct TestVulkanDevice {
 			return "Vulkan device enumeration failed";
 		}
 		for (const auto device : devices.value) {
-			if (InitializeDevice(device, require_tiling)) {
+			if (InitializeDevice(device, require_tiling, readback_queue)) {
 				return nullptr;
 			}
 		}
@@ -56,7 +56,7 @@ struct TestVulkanDevice {
 	}
 
 private:
-	bool InitializeDevice(vk::PhysicalDevice physical, bool require_tiling) {
+	bool InitializeDevice(vk::PhysicalDevice physical, bool require_tiling, bool readback_queue) {
 		vk::PhysicalDeviceVulkan12Properties limits {};
 		vk::PhysicalDeviceVulkan11Properties properties11 {.pNext = &limits};
 		vk::PhysicalDeviceProperties2 properties {.pNext = &properties11};
@@ -125,8 +125,19 @@ private:
 		const vk::DeviceQueueCreateInfo queue_info {
 		    .queueFamilyIndex = static_cast<uint32_t>(family - families.begin()),
 		    .queueCount = 1, .pQueuePriorities = &priority};
+		std::array<vk::DeviceQueueCreateInfo, 2> queue_infos {queue_info, queue_info};
+		uint32_t queue_count = 1;
+		if (readback_queue) {
+			const auto copy_family = std::ranges::find_if(families, [queue_flags](const auto& properties) {
+				return (properties.queueFlags & vk::QueueFlagBits::eTransfer) && !(properties.queueFlags & queue_flags);
+			});
+			if (copy_family == families.end()) {
+				return false;
+			}
+			queue_infos[queue_count++].queueFamilyIndex = static_cast<uint32_t>(copy_family - families.begin());
+		}
 		const vk::DeviceCreateInfo device_info {
-		    .pNext = &features13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info,
+		    .pNext = &features13, .queueCreateInfoCount = queue_count, .pQueueCreateInfos = queue_infos.data(),
 		    .enabledExtensionCount = static_cast<uint32_t>(required_extensions.size()),
 		    .ppEnabledExtensionNames = required_extensions.data(),
 		    .pEnabledFeatures = &core_features};
@@ -144,6 +155,10 @@ private:
 		graphics.physical_device_memory_properties = physical.getMemoryProperties();
 		graphics.queue_family = queue_info.queueFamilyIndex;
 		graphics.device.getQueue(graphics.queue_family, 0, &graphics.queue);
+		if (readback_queue) {
+			graphics.readback_family = queue_infos[1].queueFamilyIndex;
+			graphics.device.getQueue(graphics.readback_family, 0, &graphics.readback_queue);
+		}
 		graphics.occlusion_queries_enabled = true;
 		return true;
 	}

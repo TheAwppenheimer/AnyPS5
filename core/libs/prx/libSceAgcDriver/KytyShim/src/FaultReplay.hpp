@@ -335,6 +335,20 @@ inline bool Decode(const std::uint8_t* code, Operand& out) {
     return true;
 }
 
+// A plain load of one dword: mov r32, m32 or (v)movss xmm, m32.
+inline bool LoadsDword(const std::uint8_t* code) {
+    const auto memory = [](std::uint8_t modrm) { return modrm >> 6u != 3; };
+    if (code[0] == 0xC5) return (code[1] & 3u) == 2 && code[2] == 0x10 && memory(code[3]);
+    if (code[0] == 0xC4) return (code[1] & 0x1Fu) == 1 && (code[2] & 3u) == 2 && code[3] == 0x10 && memory(code[4]);
+    const bool scalar = code[0] == 0xF3;
+    code += scalar ? 1 : 0;
+    if ((code[0] & 0xF0u) == 0x40u) {
+        if ((code[0] & 8u) != 0 && !scalar) return false;
+        code++;
+    }
+    return scalar ? code[0] == 0x0F && code[1] == 0x10 && memory(code[2]) : code[0] == 0x8B && memory(code[1]);
+}
+
 inline int ShiftedRegister(const Operand& operand) {
     int shifted = -1;
     if (operand.base >= 0 && operand.base != 4 && operand.base != operand.index) {

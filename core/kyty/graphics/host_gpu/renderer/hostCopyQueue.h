@@ -6,6 +6,8 @@
 #include "common/spscQueue.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,6 +18,19 @@
 #include <utility>
 
 namespace Libs::Graphics {
+
+// Why the execution thread waits until the queued copies have read the guest memory.
+enum class CopyWait : uint8_t { None, Other, WriteData, Event, Label, Fill, Urgent, Count };
+
+struct CopyWaitStats {
+	struct Entry {
+		std::atomic<uint64_t> asked {0};
+		std::atomic<uint64_t> waited {0};
+		std::atomic<uint64_t> ns {0};
+	};
+	std::array<Entry, static_cast<size_t>(CopyWait::Count)> entries;
+};
+inline CopyWaitStats g_copy_wait_stats;
 
 class HostCopyQueue {
 public:
@@ -71,12 +86,18 @@ public:
 		return m_queued;
 	}
 	void WaitFor(uint64_t count) noexcept { m_completed.WaitFor(count); }
-	void Drain() {
+	void Drain(CopyWait reason) {
+		auto& stats = g_copy_wait_stats.entries[static_cast<size_t>(reason)];
+		stats.asked.fetch_add(1, std::memory_order_relaxed);
 		if (m_completed.Load() >= m_source_copies) {
 			return;
 		}
 		(void)Flush();
+		const auto begin = std::chrono::steady_clock::now();
 		m_completed.WaitFor(m_source_copies);
+		stats.waited.fetch_add(1, std::memory_order_relaxed);
+		stats.ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                       std::chrono::steady_clock::now() - begin).count()), std::memory_order_relaxed);
 	}
 
 private:

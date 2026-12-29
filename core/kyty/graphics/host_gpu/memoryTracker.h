@@ -91,6 +91,12 @@ public:
 		return manager != nullptr ? manager->KeptSync() : 0;
 	}
 
+	void NoteServedGuestStore(uint64_t vaddr, uint64_t size) {
+		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			manager->NoteServedGuestStore(offset, bytes);
+		});
+	}
+
 	void NoteGuestWriteFault(uint64_t vaddr) {
 		const auto index = vaddr / TRACKER_REGION_SIZE;
 		if (index >= REGION_COUNT) {

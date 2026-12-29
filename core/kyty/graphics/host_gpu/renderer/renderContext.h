@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/steadyReads.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -80,6 +81,12 @@ public:
 			m_bda_generation++;
 		}
 	}
+	[[nodiscard]] bool ServeGuestStores(std::span<const LibKernel::Memory::GuestStore> stores) noexcept;
+	SteadyReads&       GetSteadyReads() noexcept { return m_steady_reads; }
+	// The range is mapped and the GPU wrote it through buffers only.
+	[[nodiscard]] bool OnlyBufferWrites(uint64_t vaddr, uint64_t size) noexcept;
+	[[nodiscard]] bool ReadBackSteadyDword(uint64_t vaddr) noexcept;
+	[[nodiscard]] bool ReadBackSteadyRange(uint64_t vaddr, uint64_t size) noexcept;
 	[[nodiscard]] bool WriteAroundGpuWrites(void* destination, const void* data, uint64_t size);
 	void               CollectHotPageWrites(uint64_t vaddr = 0, uint64_t size = 0);
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
@@ -152,6 +159,7 @@ private:
 	IndirectWriteTables       m_indirect_write_tables {*this};
 	OcclusionQueries          m_occlusion_queries {*this};
 	LodStatsCounter           m_lod_stats {*this};
+	SteadyReads               m_steady_reads {*this};
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;

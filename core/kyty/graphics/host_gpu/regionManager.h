@@ -336,6 +336,15 @@ public:
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 	}
 
+	void NoteServedGuestStore(uint64_t offset, uint64_t size) noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto [start, end] = GetPageRange(offset, size);
+		for (auto& consumer: m_cpu_written) {
+			consumer.SetRangeAtomic(start, end);
+		}
+		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+	}
+
 	[[nodiscard]] static uint64_t TakeOpenedUploadBytes() noexcept {
 		return s_opened_upload_bytes.exchange(0, std::memory_order_relaxed);
 	}

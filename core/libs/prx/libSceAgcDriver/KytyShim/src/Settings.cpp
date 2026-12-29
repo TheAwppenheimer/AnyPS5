@@ -58,6 +58,7 @@ constexpr std::string_view Names[] = {
     "KYTY_LABELS_AROUND_GPU_WRITES",
     "KYTY_LOCK_STATS",
     "KYTY_LOCK_STATS_PERIOD",
+    "KYTY_NARROW_COPY_WAITS",
     "KYTY_NATIVE_RT",
     "KYTY_OCCLUSION_QUERIES",
     "KYTY_PERF_OVERLAY",
@@ -88,6 +89,7 @@ constexpr std::string_view Names[] = {
     "KYTY_RT_RESULTS",
     "KYTY_RT_SETUP_WITH_DEVICE",
     "KYTY_RT_STATS",
+    "KYTY_SERVE_GUEST_STORES",
     "KYTY_SESSION_LOG",
     "KYTY_SHADER_CACHE",
     "KYTY_SHADER_CACHE_SHARED",
@@ -99,6 +101,8 @@ constexpr std::string_view Names[] = {
     "KYTY_SHARE_EMPTY_BUFFERS",
     "KYTY_SKIP_SHADERS",
     "KYTY_SPIRV_DEBUG_PRINTF",
+    "KYTY_STEADY_READS",
+    "KYTY_STEADY_TABLES",
     "KYTY_STRETCH",
     "KYTY_STRICT_PIPELINE_MANIFEST",
     "KYTY_SUSPEND_POINT_DEPTH",
@@ -115,6 +119,7 @@ constexpr std::string_view Names[] = {
     "KYTY_VULKAN_VALIDATION",
     "KYTY_WAVE_SPLIT_CHECK",
     "KYTY_WRITE_BACK_IMAGES",
+    "KYTY_WRITE_FAULT_FOLLOWERS",
 };
 
 static_assert(std::ranges::is_sorted(Names));

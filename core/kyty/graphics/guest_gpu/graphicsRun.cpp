@@ -300,7 +300,7 @@ void GuestGpu::RunUrgentCommands() {
 	}
 	if (drain) {
 		if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
-			copies->Drain();
+			copies->Drain(CopyWait::Urgent);
 		}
 	}
 	for (auto& command: commands) {
@@ -790,10 +790,45 @@ void CommandProcessor::ReadDecisionMemory(const volatile void* address, void* va
 	CopyFromGuest(value, address, size);
 }
 
-uint64_t CommandProcessor::EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write) {
+namespace {
+
+// Callbacks that write no guest memory themselves, or wait themselves where they do, need no wait before them: a
+// submission waits for the copies queued so far.
+[[gnu::noinline]] CopyWait NarrowCopyWait(CopyWait wait) {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_NARROW_COPY_WAITS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on ? wait : CopyWait::Other;
+}
+
+[[gnu::noinline]] CopyWait EventCopyWait(uint32_t event_type) {
+	return event_type == 0x00000039 ? CopyWait::Event : CopyWait::None;
+}
+
+// The game may write to the memory of earlier draws once it sees this label.
+[[gnu::noinline]] void WaitForCopiesBeforeLabel(CommandScheduler& scheduler, uint32_t data_sel) {
+	if (auto* copies = scheduler.HostCopies(); copies != nullptr && data_sel != 0) {
+		copies->Drain(CopyWait::Label);
+	}
+}
+
+// The submission of an earlier tick did not wait for the copies queued after it.
+[[gnu::noinline]] uint64_t WaitForCopiesBeforeEarlierLabel(CommandScheduler& scheduler, uint64_t tick, uint32_t data_sel) {
+	if (tick < scheduler.CurrentTick()) {
+		WaitForCopiesBeforeLabel(scheduler, data_sel);
+	}
+	return tick;
+}
+
+}
+
+uint64_t CommandProcessor::EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write, CopyWait wait) {
 	auto operation        = MakeOperation(GpuOperationKind::Callback);
 	operation.callback    = std::move(callback);
 	operation.guest_write = write;
+	operation.copy_wait   = NarrowCopyWait(wait);
+	operation.waits_for_copies = operation.copy_wait != CopyWait::None;
 	return Emit(std::move(operation));
 }
 
@@ -836,8 +871,8 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	    operation.kind != GpuOperationKind::DrawIndirect) {
 		executor.InvalidateRenderTargetMemo();
 		if (auto* copies = GetScheduler().HostCopies();
-		    copies != nullptr && operation.kind == GpuOperationKind::Callback) {
-			copies->Drain();
+		    copies != nullptr && operation.waits_for_copies == true) {
+			copies->Drain(operation.copy_wait);
 		}
 	}
 	m_renderer.GetBufferCache().SetStreamInPlace(operation.stream_in_place);
@@ -939,7 +974,7 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
-	EmitCallback([this] { GetScheduler().Flush(); });
+	EmitCallback([this] { GetScheduler().Flush(); }, {}, CopyWait::None);
 }
 
 void CommandProcessor::NoteRecordedWork() {
@@ -957,7 +992,7 @@ void CommandProcessor::BufferFlushIfBatchReady() {
 		if (GetScheduler().CurrentTick() == m_batch_tick && m_batch_work >= MinBatchWork) {
 			GetScheduler().Flush();
 		}
-	});
+	}, {}, CopyWait::None);
 }
 
 void CommandProcessor::BufferWait() {
@@ -1088,7 +1123,7 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 			for (uint32_t i = 0; i < dw_num; i++, offset += !write_one_address) {
 				buffers.FillBuffer((offset & 0xffffu) * 4u, 4u, src[i], true);
 			}
-		});
+		}, {}, CopyWait::None);
 		return;
 	}
 
@@ -1111,7 +1146,7 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 		}
 		LibKernel::Memory::NoteEmulatorWrite(reinterpret_cast<uint64_t>(dst), bytes);
 	}, {.address = reinterpret_cast<uint64_t>(dst), .data = src, .dwords = dw_num,
-	    .one_address = write_one_address});
+	    .one_address = write_one_address}, CopyWait::WriteData);
 	if (write_one_address) {
 		NoteGuestWrite(sequence, reinterpret_cast<uint64_t>(dst), sizeof(uint32_t),
 		               src + dw_num - 1);
@@ -1201,7 +1236,7 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	const auto sequence = EmitCallback([=, this] {
 		ExecuteDmaData(dst_gds, dst_address_or_offset, src_sel, src_gds,
 		               src_address_or_offset_or_immediate, num_bytes);
-	});
+	}, {}, CopyWait::None);
 	if (!dst_gds) {
 		NoteGuestWrite(sequence, dst_address_or_offset, num_bytes);
 	}
@@ -2796,7 +2831,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 
 	const auto sequence = EmitCallback([=, this] {
 		ExecuteReleaseMem(data_sel, interrupt, address, data, interrupt_context_id);
-	});
+	}, {}, CopyWait::None);
 	const auto destination = reinterpret_cast<uint64_t>(address);
 	switch (data_sel) {
 		case 1: {
@@ -3117,7 +3152,8 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 #if defined(ANYPS5_KYTY)
 			if (m_labels_after_dumps && !at_completion) {
 				GetScheduler().DeferPriorityOperationAfter(
-				    std::max<uint64_t>(m_renderer.GetOcclusionQueries().LastPendingDumpTick(), 1),
+				    WaitForCopiesBeforeEarlierLabel(
+				        GetScheduler(), std::max<uint64_t>(m_renderer.GetOcclusionQueries().LastPendingDumpTick(), 1), data_sel),
 				    std::move(write_deferred), vaddr, size);
 			} else {
 				GetScheduler().DeferPriorityOperation(std::move(write_deferred), vaddr, size);
@@ -3157,6 +3193,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 		NoteLabelAddress(reinterpret_cast<uint64_t>(address));
 	}
 #endif
+	WaitForCopiesBeforeLabel(GetScheduler(), data_sel);
 	switch (data_sel) {
 		case 0: break;
 		case 1: {
@@ -3213,7 +3250,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 
 	const auto sequence = EmitCallback([this, event_type, event_index, event_address] {
 		ExecuteTriggerEvent(event_type, event_index, event_address);
-	});
+	}, {}, EventCopyWait(event_type));
 	if (event_type == 0x00000039) {
 		NoteGuestWrite(sequence, event_address, 16u * 2u * sizeof(uint64_t));
 	}

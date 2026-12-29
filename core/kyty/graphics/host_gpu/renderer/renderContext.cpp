@@ -62,6 +62,7 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 }
 
 void RenderContext::ShutdownGpu() {
+	m_steady_reads.Stop();
 	if (m_gpu == nullptr) {
 		return;
 	}
@@ -116,6 +117,59 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_texture_cache.FlushLazyReadback(fault_vaddr, fault_size);
 	}
 	return true;
+}
+
+bool RenderContext::ServeGuestStores(std::span<const LibKernel::Memory::GuestStore> stores) noexcept {
+	if (stores.empty() || m_gpu == nullptr || GuestGpu::IsGpuThread() || GuestGpu::IsCommandProcessorThread() ||
+	    CommandScheduler::InDeferredOperation()) {
+		return false;
+	}
+	const auto page = stores.front().vaddr & ~(TRACKER_PAGE_SIZE - 1);
+	if (!IsMapped(page, TRACKER_PAGE_SIZE) || !m_buffer_cache.MayBeGpuModified(page, TRACKER_PAGE_SIZE) ||
+	    !m_buffer_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ||
+	    m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ||
+	    m_texture_cache.WriteBackTick(page, TRACKER_PAGE_SIZE) != 0) {
+		return false;
+	}
+	bool served = false;
+	m_gpu->SendReadbackCommandSync([this, stores, page, &served] {
+		served = !m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) && m_buffer_cache.ServeGuestStores(stores);
+	});
+	BufferCache::NoteServedStores(served, stores.size());
+	if (!served) {
+		return false;
+	}
+	for (const auto& store: stores) {
+		m_texture_cache.InvalidateMemory(store.vaddr, store.size);
+		m_image_heap.InvalidateMemory(store.vaddr, store.size);
+	}
+	return true;
+}
+
+bool RenderContext::OnlyBufferWrites(uint64_t vaddr, uint64_t size) noexcept {
+	return IsMapped(vaddr, size) && m_buffer_cache.InPlaceGpuWriteTick(vaddr, size) == 0 &&
+	       m_buffer_cache.IsRegionGpuModified(vaddr, size) && !m_texture_cache.IsRegionGpuModified(vaddr, size) &&
+	       m_texture_cache.WriteBackTick(vaddr, size) == 0;
+}
+
+bool RenderContext::ReadBackSteadyRange(uint64_t vaddr, uint64_t size) noexcept {
+	if (m_gpu == nullptr || !IsMapped(vaddr, size)) {
+		return false;
+	}
+	if (OnlyBufferWrites(vaddr, size)) {
+		m_buffer_cache.ReadBackRegistered(vaddr, size);
+	}
+	return IsMapped(vaddr, size);
+}
+
+bool RenderContext::ReadBackSteadyDword(uint64_t vaddr) noexcept {
+	if (m_gpu == nullptr || !IsMapped(vaddr, sizeof(uint32_t))) {
+		return false;
+	}
+	if (OnlyBufferWrites(vaddr, sizeof(uint32_t))) {
+		m_buffer_cache.ReadBackRegistered(vaddr, 1);
+	}
+	return IsMapped(vaddr, sizeof(uint32_t));
 }
 
 void RenderContext::CollectHotPageWrites(uint64_t vaddr, uint64_t size) {

@@ -2,6 +2,7 @@
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_GPU_OPERATION_H
 
 #include "common/inlineFunction.h"
+#include "graphics/host_gpu/renderer/hostCopyQueue.h"
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <cstdint>
@@ -92,6 +93,8 @@ struct GpuOperation {
 	bool guest_sync = true;
 	bool clean = false;
 	bool stream_in_place = false;
+	CopyWait copy_wait = CopyWait::None;
+	bool     waits_for_copies = false;
 	uint32_t gpu_time_marker = 0;
 	const void*     table_ticket   = nullptr;
 	uint64_t        scout_sequence = 0;

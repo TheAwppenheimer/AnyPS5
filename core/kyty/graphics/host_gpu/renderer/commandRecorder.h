@@ -6,6 +6,7 @@
 #include "common/spscQueue.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -453,6 +454,14 @@ public:
 			return;
 		}
 		m_stream->Record([=](vk::CommandBuffer c) { c.fillBuffer(buffer, offset, size, value); });
+	}
+	void updateBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
+	                  const std::array<uint32_t, 8>& data) const {
+		if (m_stream == nullptr) {
+			m_direct.updateBuffer(buffer, offset, size, data.data());
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.updateBuffer(buffer, offset, size, data.data()); });
 	}
 	void clearColorImage(vk::Image image, vk::ImageLayout layout, const vk::ClearColorValue* color,
 	                     uint32_t range_count, const vk::ImageSubresourceRange* ranges) const;

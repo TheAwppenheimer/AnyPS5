@@ -183,7 +183,8 @@ private:
 	[[nodiscard]] GpuOperation MakeOperation(GpuOperationKind kind);
 	[[nodiscard]] GpuRegisterState SnapshotState(uint64_t sequence);
 	uint64_t                   Emit(GpuOperation&& operation);
-	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {});
+	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {},
+	                                        CopyWait wait = CopyWait::Other);
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr);
 

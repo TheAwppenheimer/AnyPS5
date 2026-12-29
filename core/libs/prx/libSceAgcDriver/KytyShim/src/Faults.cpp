@@ -11,8 +11,11 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 
 #include "prx/libSceAgcDriver/KytyShim/src/FaultReplay.hpp"
+#include "prx/libSceAgcDriver/KytyShim/src/GuestStoreDecode.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -97,6 +100,79 @@ bool TryReplayOnBacking(FaultContext& context, std::uint64_t address) {
     return true;
 }
 
+struct StoreRun {
+    std::uint64_t                         page  = 0;
+    std::uint32_t                         count = 0;
+    std::chrono::steady_clock::time_point last {};
+};
+
+// A long run of stores to one page (a copy) is cheaper with one readback of the page than with a trip to the
+// execution thread per store. Such a page goes straight to the readback for its next faults.
+class StoreRuns {
+public:
+    [[nodiscard]] static bool Admit(std::uint64_t address) {
+        const auto page = address >> 12u;
+        auto&      bulk = s_bulk[(page * 0x9E3779B97F4A7C15ull) >> 52u];
+        if (auto left = bulk.load(std::memory_order_relaxed); left != 0) {
+            bulk.store(static_cast<std::uint8_t>(left - 1), std::memory_order_relaxed);
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        t_run.count    = page == t_run.page && now - t_run.last < std::chrono::microseconds(100) ? t_run.count + 1 : 1;
+        t_run.page     = page;
+        if (t_run.count <= MaxRun) return true;
+        t_run.count = 0;
+        bulk.store(BulkFaults, std::memory_order_relaxed);
+        return false;
+    }
+    static void Served() { t_run.last = std::chrono::steady_clock::now(); }
+
+private:
+    static constexpr std::uint32_t MaxRun     = 4;
+    static constexpr std::uint8_t  BulkFaults = 64;
+    static inline std::array<std::atomic<std::uint8_t>, 4096> s_bulk {};
+    static inline thread_local StoreRun                       t_run {};
+};
+
+[[gnu::noinline]] bool TryServeGuestStore(FaultContext& context, std::uint64_t address) {
+    namespace Memory = Libs::LibKernel::Memory;
+    static const bool on = SwitchOn("KYTY_SERVE_GUEST_STORES");
+    if (!on || Libs::Graphics::GuestGpu::IsGpuThread() || Libs::Graphics::GuestGpu::IsCommandProcessorThread() ||
+        FaultReplay::Find(FaultReplay::CurrentThread()) != nullptr || !Memory::MayFaultOnGpuRead(address, 1)) {
+        return false;
+    }
+    std::array<Memory::GuestStore, 8> stores;
+    std::size_t                       length = 0;
+    const auto                        count  = GuestStoreDecode::Collect(context, address, stores, length);
+    if (count == 0 || !StoreRuns::Admit(address) || !Memory::ServeGuestStores(stores.data(), count)) return false;
+    StoreRuns::Served();
+    GuestStoreDecode::Skip(context, length);
+    return true;
+}
+
+// Answers a load of one dword that kept its value through many readbacks from the guest memory.
+bool TryReplaySteadyRead(FaultContext& context, std::uint64_t address) {
+    namespace Memory = Libs::LibKernel::Memory;
+    if (!ReplayReady() || !FaultReplay::LoadsDword(reinterpret_cast<const std::uint8_t*>(FaultReplay::InstructionPointer(context)))) {
+        return false;
+    }
+    const auto replayable = [address](std::uint64_t ea, std::uint64_t size) {
+        return ea == address && Memory::FindBackingPointer(ea, size) != nullptr && Memory::ServeSteadyRead(ea);
+    };
+    const auto backing = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
+    return FaultReplay::Start(context, address, replayable, backing);
+}
+
+[[gnu::noinline]] bool HandleGpuFault(FaultContext& context, GpuAccess access, std::uint64_t address) {
+    if (access == GpuAccess::Read && Libs::LibKernel::Memory::WatchesSteadyRead(address)) {
+        if (TryReplaySteadyRead(context, address)) return true;
+        if (!Libs::LibKernel::Memory::HandleGpuFault(access, address)) return false;
+        Libs::LibKernel::Memory::NoteSteadyRead(address);
+        return true;
+    }
+    return (access == GpuAccess::Write && TryServeGuestStore(context, address)) || Libs::LibKernel::Memory::HandleGpuFault(access, address);
+}
+
 bool ReplayAfterReadbackEnabled() {
     static const bool on = SwitchOn("KYTY_REPLAY_AFTER_READBACK");
     return on && ReplayReady();
@@ -158,7 +234,7 @@ bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address
     }
     const bool after = access == GpuAccess::Read && ReplayAfterReadbackEnabled();
     if (after) Memory::AllowReplayAfterReadback();
-    if (Memory::HandleGpuFault(access, address)) {
+    if (HandleGpuFault(context, access, address)) {
         Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
         if (after) FinishReplayAfterReadback(context, address);
         return true;

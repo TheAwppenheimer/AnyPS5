@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/inPlaceMemory.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "kernel/guestStore.h"
 
 #include <array>
 #include <atomic>
@@ -188,6 +189,12 @@ public:
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size);
+	static void        NoteServedStores(bool served, uint64_t count) noexcept;
+	[[nodiscard]] bool ServeGuestStores(std::span<const LibKernel::Memory::GuestStore> stores);
+	// Any thread: the last submitted buffer write to this page is known and the GPU has not finished it.
+	[[nodiscard]] bool GpuStillWrites(uint64_t vaddr) const noexcept;
+	// A readback like the one of a guest read fault, but only while a buffer covers the address.
+	void               ReadBackRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size) || InPlaceGpuWriteTick(vaddr, size) != 0;
 	}
@@ -463,6 +470,9 @@ private:
 	MemoryTracker                                     m_memory_tracker;
 	uint64_t                                           m_gpu_write_generation = 0;
 	WriteTicks                                        m_write_ticks;
+	static constexpr size_t PageTickEntries = 65536;
+	std::unique_ptr<std::atomic<uint64_t>[]> m_page_ticks = std::make_unique<std::atomic<uint64_t>[]>(PageTickEntries);
+	void NotePageTicks(uint64_t tick) noexcept;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
 	struct InFlightReadback {
 		uint64_t begin = 0;

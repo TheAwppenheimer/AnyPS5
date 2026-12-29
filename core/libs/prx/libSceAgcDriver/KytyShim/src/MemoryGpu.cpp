@@ -123,12 +123,29 @@ bool GpuCleanBackingEqualsSince(uint64_t vaddr, const void* expected, uint64_t s
 	return true;
 }
 
+namespace {
+
+// The bytes are GPU memory: from a table that never changes at once, otherwise after the GPU work.
+[[gnu::noinline]] bool ReadGpuWritten(Graphics::BufferCache& buffers, uint64_t vaddr, void* data, uint64_t size, bool wait) {
+	auto& steady = GetGpuResources().GetSteadyReads();
+	if (steady.ServeTable(vaddr, data, size)) return true;
+	if (!buffers.TryReadMirroredGpuWrites(vaddr, data, size)) {
+		if (!wait) return false;
+		buffers.ReadMemory(vaddr, size);
+		if (!TryReadBacking(vaddr, data, size)) return false;
+	}
+	steady.NoteTable(vaddr, data, size);
+	return true;
+}
+
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) return false;
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			if (buffers.TryReadMirroredGpuWrites(vaddr, data, size)) return true;
+			if (ReadGpuWritten(buffers, vaddr, data, size, true)) return true;
 			buffers.ReadMemory(vaddr, size);
 		}
 	}
@@ -192,7 +209,7 @@ bool TryReadAroundGpuWrites(uint64_t vaddr, void* data, uint64_t size) {
 	if (!buffers.MayBeGpuModified(vaddr, size) || !buffers.IsRegionGpuModified(vaddr, size) || GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size)) {
 		return false;
 	}
-	if (buffers.HasGpuDirtyBytes(vaddr, size)) return buffers.TryReadMirroredGpuWrites(vaddr, data, size);
+	if (buffers.HasGpuDirtyBytes(vaddr, size)) return ReadGpuWritten(buffers, vaddr, data, size, false);
 	return TryReadBacking(vaddr, data, size);
 }
 
@@ -251,7 +268,7 @@ const uint8_t* FindAroundBackingPage(uint64_t vaddr) {
 
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {
 	auto& buffers = GetGpuResources().GetBufferCache();
-	if (buffers.HasGpuDirtyBytes(vaddr, size)) return buffers.TryReadMirroredGpuWrites(vaddr, data, size);
+	if (buffers.HasGpuDirtyBytes(vaddr, size)) return ReadGpuWritten(buffers, vaddr, data, size, false);
 	std::memcpy(data, page_backing + (vaddr & 0xfffu), size);
 	return true;
 }
@@ -314,6 +331,23 @@ void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 		    {&WalkerGuestPage, &WalkerGuestRead, &WalkerAroundPage, &WalkerReadOnPage});
 	}
 #endif
+}
+
+bool ServeGuestStores(const GuestStore* stores, size_t count) noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->ServeGuestStores({stores, count});
+}
+
+bool ServeSteadyRead(uint64_t vaddr) noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->GetSteadyReads().Serve(vaddr);
+}
+
+bool WatchesSteadyRead(uint64_t vaddr) noexcept {
+	return g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, sizeof(uint32_t)) &&
+	       g_gpu_resources->GetSteadyReads().Watches(vaddr);
+}
+
+void NoteSteadyRead(uint64_t vaddr) noexcept {
+	if (g_gpu_resources != nullptr) g_gpu_resources->GetSteadyReads().Note(vaddr);
 }
 
 bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
