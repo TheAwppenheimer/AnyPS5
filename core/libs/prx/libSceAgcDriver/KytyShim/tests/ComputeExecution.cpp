@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -194,7 +195,8 @@ HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes) {
 	vk::BufferCreateInfo info;
 	result.bytes = std::max<uint64_t>((bytes + 15u) & ~uint64_t {15u}, 16u);
 	info.size    = result.bytes;
-	info.usage   = vk::BufferUsageFlagBits::eStorageBuffer;
+	info.usage   = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eUniformBuffer |
+	             vk::BufferUsageFlagBits::eShaderDeviceAddress;
 	result.buffer = Checked(gpu.device.createBuffer(info), "buffer creation");
 	const auto needs = gpu.device.getBufferMemoryRequirements(result.buffer);
 	const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
@@ -204,6 +206,9 @@ HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes) {
 		vk::MemoryAllocateInfo allocate;
 		allocate.allocationSize  = needs.size;
 		allocate.memoryTypeIndex = type;
+		vk::MemoryAllocateFlagsInfo address;
+		address.flags            = vk::MemoryAllocateFlagBits::eDeviceAddress;
+		allocate.pNext           = &address;
 		result.memory            = Checked(gpu.device.allocateMemory(allocate), "memory allocation");
 	}
 	Require(static_cast<bool>(result.memory), "the device has no host-visible memory for a buffer");
@@ -279,7 +284,9 @@ void RequireValid(const std::vector<uint32_t>& spirv, const std::string& what) {
 		messages += message;
 		messages += '\n';
 	});
-	Require(tools.Validate(spirv), what + ": the program is not valid SPIR-V: " + messages);
+	spvtools::ValidatorOptions options;
+	options.SetUniformBufferStandardLayout(true);
+	Require(tools.Validate(spirv.data(), spirv.size(), options), what + ": the program is not valid SPIR-V: " + messages);
 }
 
 std::array<uint32_t, 4> BufferDescriptor(const void* data, uint32_t records, uint32_t stride, uint32_t word3) {
@@ -295,7 +302,23 @@ struct Dispatch {
 	uint32_t                           threads = 0;
 	uint32_t                           wave_size = WaveSize;
 	std::optional<uint32_t>            sampler_word;
+	std::span<const uint32_t>          table;
+	std::span<const uint32_t>          paged; // guest memory from PagedBase on, reached through the page table
+	std::vector<uint32_t>*             spirv = nullptr;
+	Recompiler::IR::ResourceSpecialization* specialization = nullptr;
+	bool*                              lane_local = nullptr;
 };
+
+constexpr uint64_t PagedBase = 4u * BufferCache::CACHING_PAGESIZE;
+
+std::span<const uint32_t> g_table;
+
+bool ReadTableMemory(void*, uint64_t address, std::span<uint32_t> values) {
+	const auto base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_table.data()));
+	if (address < base || address + values.size_bytes() > base + g_table.size_bytes()) return false;
+	std::memcpy(values.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), values.size_bytes());
+	return true;
+}
 
 bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 	const std::string what = dispatch.name;
@@ -317,8 +340,11 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 	const auto source             = Recompiler::PrepareShaderSource(dispatch.code, options);
 	auto       translated         = Recompiler::TranslateProgram(source.decoded, options);
 	const bool lane_local         = translated.program.lane_local;
+	if (dispatch.lane_local != nullptr) *dispatch.lane_local = lane_local;
 	const auto plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
-	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
+	g_table = dispatch.table;
+	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data,
+	                                                .read_specialization_memory = dispatch.table.empty() ? nullptr : ReadTableMemory};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
 	Require(Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization),
@@ -329,6 +355,8 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 	}
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
 	RequireValid(compiled.spirv, what);
+	if (dispatch.spirv != nullptr) *dispatch.spirv = compiled.spirv;
+	if (dispatch.specialization != nullptr) *dispatch.specialization = specialization;
 	const auto info = std::move(compiled.program).TakeCompiledInfo();
 	const auto subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
@@ -336,11 +364,13 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 		return false;
 	}
 	const auto& layout = info.bindings;
-	Require(layout.UsesPushData(), what + ": the shader data does not fit the push constants");
+	const bool data_buffer = layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0;
+	Require(layout.UsesPushData() || (data_buffer && !dispatch.table.empty()), what + ": the shader data does not fit the push constants");
 	const auto buffer_count = layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)];
 	std::vector<HostBuffer>      buffers(buffer_count);
 	std::vector<void*>           targets(buffer_count, nullptr);
 	std::vector<bool>            written(buffer_count, false);
+	std::vector<uint64_t>        guest_bytes(buffer_count, 0u);
 	std::vector<uint32_t>        shader_data(layout.ShaderDataDwords(), 0u);
 	for (size_t i = 0; i < info.info.user_data_registers.size(); i++) {
 		shader_data[i] = dispatch.user_data[info.info.user_data_registers[i] - info.user_data_base];
@@ -355,10 +385,11 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 		std::copy_n(snapshot.buffers[i].dwords.begin(), std::size(descriptor.fields), descriptor.fields);
 		auto* host        = reinterpret_cast<void*>(static_cast<uintptr_t>(descriptor.Base48()));
 		const auto bytes  = descriptor.GetSize();
-		buffers[index]    = CreateHostBuffer(gpu, bytes);
+		buffers[index]    = CreateHostBuffer(gpu, std::max<uint64_t>(bytes, 16u));
 		targets[index]    = host;
 		written[index]    = resource.written;
-		std::memcpy(buffers[index].mapped, host, bytes);
+		if (bytes != 0u) std::memcpy(buffers[index].mapped, host, bytes);
+		guest_bytes[index] = bytes;
 		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
 		if (index < layout.stride_count && Recompiler::IR::HasRuntimeStride(resource.packed_stride)) {
 			shader_data[layout.StrideDword() + index] = descriptor.PackedStride() & Recompiler::IR::BufferStrideMask;
@@ -373,8 +404,10 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 		shader_data[layout.dispatch_thread_dword + 2u] = 1u;
 	}
 	Recompiler::IR::PushData push;
-	Require(layout.push_data_start_dword + shader_data.size() <= push.dwords.size(), what + ": the push data overflows");
-	std::ranges::copy(shader_data, push.dwords.begin() + layout.push_data_start_dword);
+	if (!data_buffer) {
+		Require(layout.push_data_start_dword + shader_data.size() <= push.dwords.size(), what + ": the push data overflows");
+		std::ranges::copy(shader_data, push.dwords.begin() + layout.push_data_start_dword);
+	}
 
 	std::vector<vk::DescriptorSetLayoutBinding> set_bindings;
 	if (buffer_count != 0) {
@@ -382,10 +415,50 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 		                        vk::DescriptorType::eStorageBuffer, buffer_count, vk::ShaderStageFlagBits::eCompute, nullptr});
 	}
 	std::optional<SampledTexture> texture;
+	HostBuffer srt;
+	HostBuffer words;
+	HostBuffer pages;
+	HostBuffer paged;
+	std::vector<vk::DescriptorBufferInfo> uniforms;
 	if (dispatch.sampler_word) texture = CreateSampledTexture(gpu);
 	for (auto mask = layout.descriptor_mask; mask != 0; mask &= mask - 1u) {
 		const auto kind = static_cast<BindingKind>(std::countr_zero(mask));
 		if (kind == BindingKind::Buffers || kind == BindingKind::FaultBuffer) continue;
+		if (kind == BindingKind::ShaderData) {
+			words = CreateHostBuffer(gpu, shader_data.size() * 4u);
+			std::memcpy(words.mapped, shader_data.data(), shader_data.size() * 4u);
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind),
+			                        vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
+		if (kind == BindingKind::BdaPagetable && !dispatch.paged.empty()) {
+			paged = CreateHostBuffer(gpu, dispatch.paged.size_bytes());
+			std::memcpy(paged.mapped, dispatch.paged.data(), dispatch.paged.size_bytes());
+			vk::BufferDeviceAddressInfo address_info;
+			address_info.buffer = paged.buffer;
+			const auto address  = gpu.device.getBufferAddress(address_info);
+			pages = CreateHostBuffer(gpu, 4096u * sizeof(uint64_t));
+			for (uint64_t at = 0; at < dispatch.paged.size_bytes(); at += BufferCache::CACHING_PAGESIZE) {
+				static_cast<uint64_t*>(pages.mapped)[(PagedBase + at) / BufferCache::CACHING_PAGESIZE] = address + at;
+			}
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind),
+			                        vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
+		if (kind == BindingKind::FlattenedSrt) {
+			Require(!layout.flattened_srt_uniform, what + ": a searched table stays a storage buffer");
+			srt = CreateHostBuffer(gpu, std::max<uint64_t>(snapshot.flattened_srt.size() * 4u, 16u));
+			std::memcpy(srt.mapped, snapshot.flattened_srt.data(), snapshot.flattened_srt.size() * 4u);
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind),
+			                        vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
+		if (kind == BindingKind::UniformBuffers && !dispatch.table.empty()) {
+			uniforms.assign(layout.descriptor_counts[static_cast<size_t>(kind)], {});
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eUniformBuffer,
+			                        static_cast<uint32_t>(uniforms.size()), vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
 		const bool sampler = kind == BindingKind::Samplers;
 		Require(texture && layout.descriptor_counts[static_cast<size_t>(kind)] == 1u &&
 		            (sampler || Recompiler::IR::ImageBindingResourceClass(kind) == Recompiler::IR::ImageResourceClass::Sampled),
@@ -474,6 +547,26 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 			gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
 		}
 	}
+	for (const auto& binding: set_bindings) {
+		const bool uniform = binding.descriptorType == vk::DescriptorType::eUniformBuffer;
+		const bool data    = binding.binding == Recompiler::IR::NativeBinding(ShaderType::Compute, BindingKind::ShaderData);
+		const bool table   = binding.binding == Recompiler::IR::NativeBinding(ShaderType::Compute, BindingKind::BdaPagetable);
+		if (!uniform && !data && !table && binding.binding != Recompiler::IR::NativeBinding(ShaderType::Compute, BindingKind::FlattenedSrt)) continue;
+		const vk::DescriptorBufferInfo srt_info {data ? words.buffer : table ? pages.buffer : srt.buffer, 0u, VK_WHOLE_SIZE};
+		if (uniform) {
+			std::ranges::fill(uniforms, srt_info);
+			for (const auto& resource: info.info.buffers) {
+				if (resource.uniform_index < uniforms.size()) uniforms[resource.uniform_index].buffer = buffers[resource.descriptor_index].buffer;
+			}
+		}
+		vk::WriteDescriptorSet write;
+		write.dstSet          = set;
+		write.dstBinding      = binding.binding;
+		write.descriptorCount = binding.descriptorCount;
+		write.descriptorType  = binding.descriptorType;
+		write.pBufferInfo     = uniform ? uniforms.data() : &srt_info;
+		gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
 	if (fault_buffer) {
 		const vk::DescriptorBufferInfo marks_info {marks.buffer, 0u, VK_WHOLE_SIZE};
 		vk::WriteDescriptorSet         write;
@@ -515,7 +608,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 	Checked(gpu.queue.waitIdle(), "queue wait");
 
 	for (uint32_t index = 0; index < buffer_count; index++) {
-		if (written[index]) std::memcpy(targets[index], buffers[index].mapped, buffers[index].bytes);
+		if (written[index]) std::memcpy(targets[index], buffers[index].mapped, guest_bytes[index]);
 		DestroyHostBuffer(gpu, buffers[index]);
 	}
 	if (fault_buffer) {
@@ -526,6 +619,10 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch) {
 		        what + ": the loop guard stopped a loop that ends on its own");
 		DestroyHostBuffer(gpu, marks);
 	}
+	if (srt.buffer) DestroyHostBuffer(gpu, srt);
+	if (words.buffer) DestroyHostBuffer(gpu, words);
+	if (pages.buffer) DestroyHostBuffer(gpu, pages);
+	if (paged.buffer) DestroyHostBuffer(gpu, paged);
 	gpu.device.destroyCommandPool(command_pool);
 	gpu.device.destroyDescriptorPool(pool);
 	gpu.device.destroyPipeline(pipeline);
@@ -1037,6 +1134,178 @@ void SamplerSpill(const Gpu& gpu) {
 	std::printf("sampler spill: %td/%u lanes sampled 1.0\n", sampled, Threads);
 }
 
+constexpr uint32_t TableEntries = 16u;
+constexpr uint32_t EntryDwords  = 1024u;
+alignas(256) std::array<uint32_t, TableEntries * 4u>          g_sharps {};
+alignas(256) std::array<uint32_t, TableEntries * EntryDwords> g_records {};
+alignas(256) std::array<uint32_t, Threads * 2u>               g_loaded {};
+
+float HalfToFloat(uint32_t half) {
+	const int   exponent = static_cast<int>((half >> 10u) & 31u);
+	const float fraction = static_cast<float>(half & 1023u) / 1024.0f;
+	const float value = exponent == 0 ? std::ldexp(fraction, -14) : std::ldexp(1.0f + fraction, exponent - 15);
+	return (half & 0x8000u) != 0u ? -value : value;
+}
+
+uint32_t SwitchTargets(std::span<const uint32_t> spirv) {
+	uint32_t most = 0;
+	for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16u) {
+		if ((spirv[at] & 0xffffu) != 251u) continue;
+		std::vector<uint32_t> labels {spirv[at + 2u]};
+		for (size_t word = at + 4u; word < at + (spirv[at] >> 16u); word += 2u) labels.push_back(spirv[word]);
+		std::ranges::sort(labels);
+		const auto repeated = std::ranges::unique(labels);
+		most = std::max(most, static_cast<uint32_t>(labels.size() - repeated.size()));
+	}
+	return most;
+}
+
+// A wave picks one of 16 V#s of a table; the records have several sizes, two formats and an empty entry. The 32-bit load
+// binds every buffer of the table, the 16-bit one reads the V# the wave picked through the page table.
+void LoadsFromTable(const Gpu& gpu, bool half, bool mixed) {
+	alignas(256) static std::array<uint32_t, 64> code {};
+	const std::array<uint32_t, 13> words {
+	    0xd760000cu, 0x00000500u,              // v_readlane_b32 s12, v0, s2: the lane number, s2 itself
+	    0xbf800000u, 0x870c8f0cu, 0x8f0c840cu, // s12 = (s12 & 15) << 4
+	    0xf4280304u, 0x18000000u, 0xbf8c0000u, // s_buffer_load_dwordx4 s[12:15], s[8:11], s12
+	    half ? 0xe2042000u : 0xe0042000u, 0x80030200u, 0xbf8c0000u, // buffer_load_format(_d16)_xy v2, v0, idxen
+	    0xe0742000u, 0x80010200u,              // buffer_store_dwordx2 v[2:3], v0, s[4:7], idxen
+	};
+	std::ranges::copy(words, code.begin());
+	code[words.size()] = 0xbf810000u;
+	const std::string name = std::string("load from a buffer table (") + (half ? "16-bit, " : "32-bit, ") + (mixed ? "mixed sizes)" : "one size)");
+	constexpr std::array<uint32_t, 8> sizes {4u, 8u, 12u, 24u, 36u, 40u, 8u, 4u};
+	const auto fill = [&](uint32_t turn) {
+		uint32_t state = 0x1234567u;
+		for (auto& word: g_records) {
+			state = state * 1664525u + 1013904223u;
+			word  = (state >> 3u) & 0x7bff7bffu; // also finite as two halves
+		}
+		for (uint32_t entry = 0; entry < TableEntries; ++entry) {
+			const auto stride  = mixed ? sizes[(entry + turn) % sizes.size()] : 8u;
+			const auto format  = static_cast<uint32_t>(mixed && entry == 5u ? Prospero::BufferFormat::k16_16Float : Prospero::BufferFormat::k16_16UNorm);
+			const auto records = mixed && entry == 9u ? 0u : entry == 11u ? 20u : Threads;
+			const auto* data   = half ? reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(PagedBase + entry * EntryDwords * 4u))
+			                          : &g_records[entry * EntryDwords];
+			const auto sharp   = BufferDescriptor(data, records, stride, 0xfacu | (format << 12u) | (1u << 24u));
+			std::ranges::copy(sharp, g_sharps.begin() + entry * 4u);
+		}
+	};
+	std::array<Recompiler::IR::ResourceSpecialization, 2> specializations;
+	for (uint32_t turn = 0; turn < 2u; ++turn) {
+		fill(turn);
+		for (uint32_t key = 0; key < TableEntries; ++key) {
+			g_loaded.fill(0xdeadbeefu);
+			std::vector<uint32_t> spirv;
+			Dispatch dispatch;
+			dispatch.name    = name.c_str();
+			dispatch.code    = code;
+			dispatch.threads = Threads;
+			dispatch.table   = g_sharps;
+			if (half) dispatch.paged = g_records;
+			dispatch.spirv   = &spirv;
+			dispatch.specialization = &specializations[turn];
+			dispatch.user_data[2] = key;
+			std::ranges::copy(BufferDescriptor(g_loaded.data(), Threads, 8u, 0xfacu | (20u << 12u) | (1u << 24u)), dispatch.user_data.begin() + 4);
+			std::ranges::copy(BufferDescriptor(g_sharps.data(), sizeof(g_sharps), 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)), dispatch.user_data.begin() + 8);
+			if (!Run(gpu, dispatch)) return;
+			if (key == 0u && !half) {
+				const auto tables = std::ranges::count_if(specializations[turn].buffers, [](const auto& buffer) {
+					return buffer.indirect_root != Recompiler::IR::BufferResource::NoIndirectBuffer; });
+				Check(tables >= TableEntries, name + ": the program reads a table of buffers");
+				Check(SwitchTargets(spirv) <= 4u, name + ": the load has one copy per kind of record, not per buffer (" + std::to_string(SwitchTargets(spirv)) + ")");
+			}
+			const auto* sharp   = &g_sharps[key * 4u];
+			const auto  stride  = (sharp[1] >> 16u) & 0x3fffu;
+			const bool  as_half = ((sharp[3] >> 12u) & 0x7fu) == static_cast<uint32_t>(Prospero::BufferFormat::k16_16Float);
+			for (uint32_t tid = 0; tid < Threads; ++tid) {
+				std::array<float, 2> expected {};
+				if (tid < sharp[2]) {
+					const auto word = g_records[key * EntryDwords + tid * stride / 4u];
+					for (uint32_t part = 0; part < 2u; ++part) {
+						const auto bits = (word >> (part * 16u)) & 0xffffu;
+						expected[part] = as_half ? HalfToFloat(bits) : static_cast<float>(bits) / 65535.0f;
+					}
+				}
+				for (uint32_t part = 0; part < 2u; ++part) {
+					const auto raw    = g_loaded[tid * 2u + (half ? 0u : part)];
+					const auto actual = half ? HalfToFloat((raw >> (part * 16u)) & 0xffffu) : std::bit_cast<float>(raw);
+					const auto slack  = half ? std::max(std::abs(expected[part]) / 1024.0f, 1.0f / 16777216.0f) : std::abs(expected[part]) * 2.4e-7f;
+					Check(std::abs(actual - expected[part]) <= slack, name + ": turn " + std::to_string(turn) + ", entry " + std::to_string(key) +
+					      ", thread " + std::to_string(tid) + ", part " + std::to_string(part) + ": " + std::to_string(actual) + " instead of " + std::to_string(expected[part]));
+				}
+			}
+		}
+	}
+	Check(specializations[0] == specializations[1], name + ": other record sizes keep the shader variant");
+}
+
+}
+
+constexpr uint32_t HalfPasses = 4u;
+constexpr uint32_t HalfThreads = 128u;
+constexpr uint32_t HalfDelay = 32u;
+alignas(256) std::array<uint32_t, 2u * HalfPasses * HalfThreads> g_halves {};
+alignas(256) std::array<uint32_t, (32u + 3u * HalfDelay) * HalfPasses + 1u> g_halves_code {};
+
+// Each lane stores, waits for the wave's stores and loads what a lane of the other half stored, with no barrier. The upper
+// half first follows a chain of loads, so that it stores later than the lower half. With
+// from_input it loads another buffer instead, which leaves the halves independent.
+void StoresReachTheOtherHalf(const Gpu& gpu, uint32_t threads, bool from_input) {
+	const std::string name = "stores reach the other half (" + std::to_string(threads) + " threads" +
+	                         (from_input ? ", another buffer)" : ")");
+	size_t at = 0;
+	for (uint32_t pass = 0; pass < HalfPasses; ++pass) {
+		for (const uint32_t word: {
+		         0x4a0200ffu, pass * HalfThreads,                        // v1 = v0 + pass * 128
+		         0x3a0400ffu, 0x5a5a0000u + pass,                        // v2 = v0 ^ (0x5a5a0000 + pass)
+		         0x7e080280u, 0x360a00a0u, 0x7d8a0a80u,                  // v4 = 0, vcc = (v0 & 32) != 0
+		         0xbe88246au, 0xbf880000u + 3u * HalfDelay}) {           // s_and_saveexec_b64 s[8:9], vcc, s_cbranch_execz
+			g_halves_code[at++] = word;
+		}
+		for (uint32_t load = 0; load < HalfDelay; ++load) {
+			for (const uint32_t word: {0xe0302000u, 0x80000404u, 0xbf8c3f70u}) g_halves_code[at++] = word; // v4 = input[v4]
+		}
+		for (const uint32_t word: {
+		         0xbefe0408u,                                            // exec = s[8:9]
+		         0x2c080894u, 0x3a040504u,                               // v2 ^= v4 >> 20, which is 0
+		         0xe0706000u, 0x80010201u,                               // output[v1] = v2
+		         0xbbfd0000u,                                            // s_waitcnt_vscnt null, 0
+		         0x3a0602a0u,                                            // v3 = v1 ^ 32
+		         0xe030e000u, from_input ? 0x80000403u : 0x80010403u,    // v4 = output[v3], or input[v3]
+		         0xbf8c3f70u,                                            // s_waitcnt vmcnt(0)
+		         0x4a0202ffu, HalfPasses * HalfThreads,                  // v1 += 4 * 128
+		         0xe0702000u, 0x80010401u,                               // output[v1] = v4
+		         0xbf800000u}) {
+			g_halves_code[at++] = word;
+		}
+	}
+	g_halves_code[at++] = 0xbf810000u;
+	alignas(256) static std::array<uint32_t, HalfPasses * HalfThreads> input;
+	for (uint32_t i = 0; i < input.size(); ++i) input[i] = 0x7000u + i;
+	uint32_t wrong = 0, dispatches = 0;
+	bool     lane_local = false;
+	for (; dispatches < 5u; ++dispatches) {
+		g_halves.fill(0xdeadbeefu);
+		Dispatch dispatch;
+		dispatch.name       = name.c_str();
+		dispatch.code       = std::span(g_halves_code).first(at);
+		dispatch.threads    = threads;
+		dispatch.lane_local = &lane_local;
+		dispatch.user_data  = TwoBuffers(BufferDescriptor(input.data(), input.size(), 4u, StrideWord3),
+		                                 BufferDescriptor(g_halves.data(), g_halves.size(), 4u, StrideWord3));
+		if (!Run(gpu, dispatch)) return;
+		for (uint32_t pass = 0; pass < HalfPasses; ++pass) {
+			for (uint32_t tid = 0; tid < threads; ++tid) {
+				const auto index    = pass * HalfThreads + tid;
+				const auto expected = from_input ? input[index ^ 32u] : (tid ^ 32u) ^ (0x5a5a0000u + pass);
+				if (g_halves[HalfPasses * HalfThreads + index] != expected) ++wrong;
+			}
+		}
+	}
+	Check(wrong == 0u, name + ": " + std::to_string(wrong) + " of " + std::to_string(dispatches * HalfPasses * threads) +
+	                       " loads missed the other half's store");
+	Check(lane_local == from_input, name + ": the program is " + (lane_local ? "" : "not ") + "lane-local");
 }
 
 int main(int argc, char** argv) {
@@ -1060,6 +1329,12 @@ int main(int argc, char** argv) {
 		QuadSumOfAbsoluteDifferences(*gpu);
 		SumOfAbsoluteDifferencesClamp(*gpu);
 		MultiplyThenAddRoundsProduct(*gpu);
+		for (const uint32_t threads: {64u, 128u}) {
+			for (const bool from_input: {false, true}) StoresReachTheOtherHalf(*gpu, threads, from_input);
+		}
+		for (const bool half: {false, true}) {
+			for (const bool mixed: {false, true}) LoadsFromTable(*gpu, half, mixed);
+		}
 	}
 	const auto name = gpu->name;
 	CloseGpu(*gpu);

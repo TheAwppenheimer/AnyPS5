@@ -337,7 +337,7 @@ public:
 			}
 			out[block] = state;
 		}
-		return WaveBranches(out, reached, reason);
+		return StoresReachLoads(reached, reason) && WaveBranches(out, reached, reason);
 	}
 
 private:
@@ -864,6 +864,52 @@ private:
 				if (!queued[s]) {
 					queued[s] = true;
 					work.push_back(s);
+				}
+			}
+		}
+		return true;
+	}
+
+	// A full store wait makes the stores of the whole wave visible to its later loads. The halves of a lane-local program do
+	// not wait for each other there, so no such load may read a buffer the program stores to. Buffers are told apart by the
+	// registers of their V#.
+	bool StoresReachLoads(const std::vector<bool>& reached, std::string* reason) const {
+		struct Stores {
+			Scalars issued, waited;
+			bool    operator==(const Stores&) const = default;
+		};
+		const auto&         blocks = m_cfg.blocks;
+		std::vector<Stores> in(blocks.size());
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (size_t block = 0; block < blocks.size(); ++block) {
+				if (!reached[block]) continue;
+				Stores stores = in[block];
+				for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i) {
+					const auto& inst = m_program.instructions[i];
+					if (inst.opcode == Opcode::S_BARRIER) stores = {};
+					if (inst.opcode == Opcode::S_WAITCNT_VSCNT && (inst.src1.value & 63u) == 0u) stores.waited |= stores.issued;
+					if (inst.family != Family::MUBUF && inst.family != Family::MTBUF) continue;
+					const int  resource = ScalarIndex(inst.src1);
+					const auto name     = magic_enum::enum_name(inst.opcode);
+					const bool atomic   = name.find("ATOMIC") != std::string_view::npos;
+					if (resource < 0) continue;
+					if ((atomic || name.find("LOAD") != std::string_view::npos) && stores.waited.test(resource)) {
+						if (reason != nullptr)
+							*reason = fmt::format("a load of what the other half stored before a store wait (0x{:x})", inst.pc);
+						return false;
+					}
+					if (atomic || name.find("STORE") != std::string_view::npos) stores.issued.set(resource);
+				}
+				for (const auto id: blocks[block].successors) {
+					const auto found = m_index_of.find(id);
+					if (found == m_index_of.end()) continue;
+					auto       merged = in[found->second];
+					merged.issued |= stores.issued;
+					merged.waited |= stores.waited;
+					if (merged == in[found->second]) continue;
+					in[found->second] = merged;
+					changed           = true;
 				}
 			}
 		}
