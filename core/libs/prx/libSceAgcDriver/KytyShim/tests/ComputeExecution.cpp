@@ -286,7 +286,8 @@ void RequireValid(const std::vector<uint32_t>& spirv, const std::string& what) {
 	});
 	spvtools::ValidatorOptions options;
 	options.SetUniformBufferStandardLayout(true);
-	Require(tools.Validate(spirv.data(), spirv.size(), options), what + ": the program is not valid SPIR-V: " + messages);
+	const bool valid = tools.Validate(spirv.data(), spirv.size(), options);
+	Require(valid, what + ": the program is not valid SPIR-V: " + messages);
 }
 
 std::array<uint32_t, 4> BufferDescriptor(const void* data, uint32_t records, uint32_t stride, uint32_t word3) {
@@ -1244,6 +1245,97 @@ void LoadsFromTable(const Gpu& gpu, bool half, bool mixed) {
 	Check(specializations[0] == specializations[1], name + ": other record sizes keep the shader variant");
 }
 
+constexpr uint32_t GroupEntries = 5u;
+alignas(256) std::array<uint32_t, GroupEntries * 4u> g_group_sharps {};
+alignas(256) std::array<uint32_t, Threads * 4u>      g_grouped {};
+
+uint32_t VectorLoads(std::span<const uint32_t> spirv, uint32_t components) {
+	std::vector<uint32_t> types;
+	uint32_t              loads = 0;
+	for (size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+		const auto op = spirv[at] & 0xffffu;
+		if (op == 23u && spirv[at + 3u] == components) types.push_back(spirv[at + 1u]);
+		if (op == 61u && (spirv[at] >> 16u) == 6u && std::ranges::find(types, spirv[at + 1u]) != types.end()) ++loads;
+	}
+	return loads;
+}
+
+uint32_t CallsWithWords(std::span<const uint32_t> spirv, uint32_t words) {
+	uint32_t calls = 0;
+	for (size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+		if ((spirv[at] & 0xffffu) == 57u && (spirv[at] >> 16u) == words) ++calls;
+	}
+	return calls;
+}
+
+// Loads of several dwords through a V# the shader puts together itself, so through the page table: within a page, across the
+// end of one, past the last record, past the stride and in a page that is not there.
+void GroupedLoads(const Gpu& gpu, uint32_t components, bool formatted, bool corners = false) {
+	alignas(256) static std::array<uint32_t, 64> code {};
+	const uint32_t load  = formatted ? 0xe0002000u | ((components - 1u) << 18u) : components == 2u ? 0xe0342000u : components == 3u ? 0xe03c2000u : 0xe0382000u;
+	const uint32_t store = components == 2u ? 0xe0742000u : components == 3u ? 0xe07c2000u : 0xe0782000u;
+	std::vector<uint32_t> words {
+	    0xd760000cu, 0x00000500u, 0xbf800000u,              // v_readlane_b32 s12, v0, s2: the lane number, s2 itself
+	    0x8f0c840cu, 0xf4280304u, 0x18000000u, 0xbf8c0000u, // s12 <<= 4, s_buffer_load_dwordx4 s[12:15], s[8:11], s12
+	    0x880c030cu, 0x880e030eu,                           // s12 |= s3, s14 |= s3, which is 0
+	    load, 0x80030200u, 0xbf8c0000u,                     // buffer_load_dwordxN v2, v0, s[12:15], idxen
+	    store, 0x80010200u, 0xbf800000u, 0xbf810000u,
+	};
+	if (corners) {
+		const std::array<uint32_t, 8> loads {
+		    0x4a0a0081u, 0x4a0c0087u,                                       // v5 = v0 + 1, v6 = v0 + 7
+		    0xe0002000u, 0x80030200u, 0xe0002000u, 0x80030305u, 0xe0002000u, 0x80030406u, // buffer_load_format_x v2, v3, v4
+		};
+		words.erase(words.begin() + 9, words.begin() + 11);
+		words.insert(words.begin() + 9, loads.begin(), loads.end());
+	}
+	code.fill(0xbf810000u);
+	std::ranges::copy(words, code.begin());
+	const std::string name = corners ? std::string("three loads in a row") : "grouped loads of " + std::to_string(components) + (formatted ? " components" : " dwords");
+	for (uint32_t i = 0; i < g_records.size(); ++i) g_records[i] = 0x40000000u + i;
+	constexpr uint64_t PageBytes = BufferCache::CACHING_PAGESIZE;
+	struct Entry { uint64_t offset; uint32_t stride; uint32_t records; };
+	const std::array<Entry, GroupEntries> entries {{
+	    {256u, 16u, Threads}, {PageBytes - 116u, 20u, Threads}, {512u, 16u, 20u}, {1024u, 8u, Threads}, {sizeof(g_records) - 512u, 16u, Threads},
+	}};
+	for (uint32_t entry = 0; entry < GroupEntries; ++entry) {
+		const auto* data = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(PagedBase + entries[entry].offset));
+		std::ranges::copy(BufferDescriptor(data, entries[entry].records, entries[entry].stride, 0xfacu | (77u << 12u) | (1u << 24u)),
+		                  g_group_sharps.begin() + entry * 4u);
+	}
+	for (uint32_t key = 0; key < GroupEntries; ++key) {
+		g_grouped.fill(0xdeadbeefu);
+		std::vector<uint32_t> spirv;
+		Dispatch dispatch;
+		dispatch.name         = name.c_str();
+		dispatch.code         = code;
+		dispatch.threads      = Threads;
+		dispatch.table        = g_group_sharps;
+		dispatch.paged        = g_records;
+		dispatch.spirv        = &spirv;
+		dispatch.user_data[2] = key;
+		std::ranges::copy(BufferDescriptor(g_grouped.data(), Threads, 16u, 0xfacu | (77u << 12u) | (1u << 24u)), dispatch.user_data.begin() + 4);
+		std::ranges::copy(BufferDescriptor(g_group_sharps.data(), sizeof(g_group_sharps), 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
+		                  dispatch.user_data.begin() + 8);
+		if (!Run(gpu, dispatch)) return;
+		if (key == 0u && corners) Check(CallsWithWords(spirv, 21u) != 0u, name + ": the program loads them together");
+		if (key == 0u && !formatted) Check(VectorLoads(spirv, components) != 0u, name + ": the program loads them together");
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			for (uint32_t part = 0; part < components; ++part) {
+				constexpr std::array<uint32_t, 3> steps {0u, 1u, 7u};
+				const auto record   = tid + (corners ? steps[part] : 0u);
+				const auto at       = (entries[key].offset + record * entries[key].stride) / 4u + (corners ? 0u : part);
+				const bool fits     = formatted ? entries[key].stride >= 16u : part * 4u < entries[key].stride;
+				const bool inside   = record < entries[key].records && fits && at < g_records.size();
+				const auto expected = inside ? 0x40000000u + static_cast<uint32_t>(at) : 0u;
+				const auto actual   = g_grouped[tid * 4u + part];
+				Check(actual == expected, name + ": entry " + std::to_string(key) + ", thread " + std::to_string(tid) + ", part " +
+				      std::to_string(part) + ": " + Hex(actual) + " instead of " + Hex(expected));
+			}
+		}
+	}
+}
+
 }
 
 constexpr uint32_t HalfPasses = 4u;
@@ -1464,6 +1556,10 @@ int main(int argc, char** argv) {
 		for (const bool half: {false, true}) {
 			for (const bool mixed: {false, true}) LoadsFromTable(*gpu, half, mixed);
 		}
+		for (const bool formatted: {false, true}) {
+			for (const uint32_t components: {2u, 3u, 4u}) GroupedLoads(*gpu, components, formatted);
+		}
+		GroupedLoads(*gpu, 3u, true, true);
 		for (const uint32_t threads: {WaveSize, WaterfallThreads}) {
 			for (const auto rounds: {Rounds::Free, Rounds::CountedByLanes, Rounds::SummedInScalar}) WaterfallLoop(*gpu, threads, rounds);
 		}

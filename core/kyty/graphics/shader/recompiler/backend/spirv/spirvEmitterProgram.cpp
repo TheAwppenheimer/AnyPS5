@@ -2026,6 +2026,7 @@ void EmitProgram(EmitterState& state) {
 		EmitPixelEntryPoint(state);
 	}
 #endif
+	DefineIndirectBatchLoads(ctx);
 	DefineBdaLoads(state);
 }
 

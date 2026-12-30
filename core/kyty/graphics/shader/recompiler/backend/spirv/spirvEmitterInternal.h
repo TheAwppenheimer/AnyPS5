@@ -161,6 +161,8 @@ struct EmitterState {
 	std::unordered_set<const IR::Inst*>             pair_shared;
 	uint32_t                                         bda_masked_function     = 0;
 	std::map<std::array<uint32_t, 2>, uint32_t>      bda_load_functions;
+	std::map<uint32_t, uint32_t>                     bda_group_functions;
+	std::map<uint32_t, uint32_t>                     indirect_batch_functions;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
@@ -393,6 +395,7 @@ struct ValueEmitContext {
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;
 	bool                                                               quad_read  = false;
+	std::unordered_map<const IR::Inst*, uint32_t>                      batched_loads;
 };
 
 constexpr uint32_t NoImageComponent = 0xffffffffu;
@@ -665,6 +668,7 @@ uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);
 void EmitProgram(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
+void DefineIndirectBatchLoads(ValueEmitContext& ctx);
 void DefineBdaLoads(EmitterState& state);
 void EmitGuestRayCount(EmitterState& state, uint32_t count);
 void EmitRayMarkCount(EmitterState& state, uint32_t dword, uint32_t count);
