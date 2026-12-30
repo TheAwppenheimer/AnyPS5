@@ -20,6 +20,25 @@ struct Feature;
 
 class Parameter {
 public:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// NVIDIA builds NGX with MSVC, which lays out overloaded virtual functions in reverse order of declaration.
+	virtual void Set(const char* name, void* value)                     = 0;
+	virtual void Set(const char* name, D3D12Resource* value)            = 0;
+	virtual void Set(const char* name, D3D11Resource* value)            = 0;
+	virtual void Set(const char* name, int value)                       = 0;
+	virtual void Set(const char* name, unsigned int value)              = 0;
+	virtual void Set(const char* name, double value)                    = 0;
+	virtual void Set(const char* name, float value)                     = 0;
+	virtual void Set(const char* name, unsigned long long value)        = 0;
+	virtual int  Get(const char* name, void** value) const              = 0;
+	virtual int  Get(const char* name, D3D12Resource** value) const     = 0;
+	virtual int  Get(const char* name, D3D11Resource** value) const     = 0;
+	virtual int  Get(const char* name, int* value) const                = 0;
+	virtual int  Get(const char* name, unsigned int* value) const       = 0;
+	virtual int  Get(const char* name, double* value) const             = 0;
+	virtual int  Get(const char* name, float* value) const              = 0;
+	virtual int  Get(const char* name, unsigned long long* value) const = 0;
+#else
 	virtual void Set(const char* name, unsigned long long value)        = 0;
 	virtual void Set(const char* name, float value)                     = 0;
 	virtual void Set(const char* name, double value)                    = 0;
@@ -36,6 +55,7 @@ public:
 	virtual int  Get(const char* name, D3D11Resource** value) const     = 0;
 	virtual int  Get(const char* name, D3D12Resource** value) const     = 0;
 	virtual int  Get(const char* name, void** value) const              = 0;
+#endif
 	virtual void Reset()                                                = 0;
 
 protected:
