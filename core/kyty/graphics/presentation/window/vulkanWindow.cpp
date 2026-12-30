@@ -463,7 +463,6 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-	if (BufferCache::CommandMemoryInPlaceRequested()) {
 	bool pageable_memory = false;
 	if (GraphicContext::MemoryPoolsWanted() && HasExtension(available_extensions, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
 		const bool pageable = HasExtension(available_extensions, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
@@ -481,6 +480,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	LOGF("Vulkan memory priorities: %s, pageable card memory: %s\n", graphics.memory_priority_enabled ? "true" : "false",
 	     pageable_memory ? "true" : "false");
+	if (BufferCache::CommandMemoryInPlaceRequested()) {
 		graphics.host_import_enabled = add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 		if (graphics.host_import_enabled) {
 			vk::PhysicalDeviceExternalMemoryHostPropertiesEXT host {};
@@ -741,11 +741,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.indirect_draws_enabled = device_features.multiDrawIndirect == VK_TRUE &&
 	                                  device_features.drawIndirectFirstInstance == VK_TRUE &&
 	                                  features12.drawIndirectCount == VK_TRUE;
-	device_features.shaderInt64 = VK_TRUE;
 	const bool sparse_buffers = supported2.features.sparseBinding && supported2.features.sparseResidencyBuffer &&
 	                            graphics.physical_device_properties.sparseProperties.residencyNonResidentStrict;
 	device_features.sparseBinding         = sparse_buffers;
 	device_features.sparseResidencyBuffer = sparse_buffers;
+	device_features.shaderInt64 = VK_TRUE;
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
 
@@ -772,8 +772,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	LOGF("Vulkan native ray tracing: %s\n", graphics.native_ray_tracing_enabled ? "true" : "false");
 	RayTracing::SetDeviceSupport(graphics.native_ray_tracing_enabled);
 	const float                              queue_priority = 1.0f;
-	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
 	const std::array<float, 2>               readback_priorities {1.0f, 1.0f};
+	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
 	queue_create_infos[0] = {
 	    .queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
 	uint32_t   queue_create_count = 1;
@@ -874,7 +874,6 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		device_info.pNext       = &interlock_enabled;
 	}
 #endif
-	vk::Device device = nullptr;
 	vk::PhysicalDeviceMemoryPriorityFeaturesEXT priority_enabled {.memoryPriority = VK_TRUE};
 	if (graphics.memory_priority_enabled) {
 		auto& device_info      = create.get<vk::DeviceCreateInfo>();
@@ -887,6 +886,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		pageable_enabled.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext      = &pageable_enabled;
 	}
+	vk::Device device = nullptr;
 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
 	                     "vkCreateDevice");
 	return device;
@@ -1210,10 +1210,10 @@ void WindowContext::CreateVulkan() {
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
-	}
 		if (graphic_ctx.sparse_binding_enabled) {
 			graphic_ctx.device.getQueue(graphic_ctx.readback_family, 1, &graphic_ctx.sparse_queue);
 		}
+	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);

@@ -460,7 +460,6 @@ bool F32ProductNoContractionEnabled() {
 	return enabled;
 }
 
-std::filesystem::path ShaderStorePath() {
 bool WaterfallLoopsRunOnce() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_WATERFALL_LOOPS");
@@ -471,6 +470,7 @@ bool WaterfallLoopsRunOnce() {
 	return enabled;
 }
 
+std::filesystem::path ShaderStorePath() {
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
 	    Config::GraphicsDebugDumpEnabled()) {
 		return {};

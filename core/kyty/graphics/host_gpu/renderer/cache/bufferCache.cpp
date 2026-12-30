@@ -13,8 +13,8 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/sparseTable.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/execHelpers.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -243,12 +243,12 @@ void BufferCache::ChangeRegister(BufferId id) {
 		for (uint64_t i = 0; i < size_pages; ++i) {
 			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
 		}
-		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
-		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
-	} else {
 		if (m_bda_pagetable_memory != nullptr) {
 			m_bda_pagetable_memory->Require(table_offset, addresses.size() * sizeof(vk::DeviceAddress));
 		}
+		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
+		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
+	} else {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_buffer_set_epoch++;
 		NoteBufferRegions(buffer, false);
@@ -390,9 +390,6 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	return true;
 }
 
-BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
-                         PageManager& page_manager, TextureCache& texture_cache, RenderContext* resources)
-    : m_graphics(graphics), m_scheduler(scheduler), m_resources(resources),
 static Buffer CreatePageTable(GraphicContext& graphics, CommandScheduler& scheduler) {
 	if (SparseTable::Supported(graphics)) {
 		return {graphics, scheduler, Buffer::WithoutMemory {}, AllFlags,
@@ -401,6 +398,9 @@ static Buffer CreatePageTable(GraphicContext& graphics, CommandScheduler& schedu
 	return {graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, BufferCache::BDA_PAGETABLE_SIZE};
 }
 
+BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+                         PageManager& page_manager, TextureCache& texture_cache, RenderContext* resources)
+    : m_graphics(graphics), m_scheduler(scheduler), m_resources(resources),
       m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(CreatePageTable(graphics, scheduler)),
@@ -426,11 +426,11 @@ static Buffer CreatePageTable(GraphicContext& graphics, CommandScheduler& schedu
 	} else {
 		m_bda_pagetable_buffer.Fill(0, m_bda_pagetable_buffer.Size(), 0);
 	}
+	auto* fault_buffer = m_fault_manager.GetFaultBuffer();
+	fault_buffer->Fill(0, fault_buffer->Size(), 0);
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
-	auto* fault_buffer = m_fault_manager.GetFaultBuffer();
-	fault_buffer->Fill(0, fault_buffer->Size(), 0);
 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
 	GetBuffer(null_id).Fill(0, 16, 0);
 	m_scheduler.SetSubmitHook(
