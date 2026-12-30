@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/dlss.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -743,6 +744,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (m_refused_fill.address != 0) {
 			m_context.GetTextureCache().NoteMetaFill(m_refused_fill.address, m_refused_fill.size,
 			                                         m_refused_fill.value, false);
+		}
+		if (Dlss::InPlaceOfGame()) {
+			ReplaceGameUpscaler(buffer, input_info);
 		}
 	};
 	if (RtCheck().Sample(*compute_module, buffer)) {

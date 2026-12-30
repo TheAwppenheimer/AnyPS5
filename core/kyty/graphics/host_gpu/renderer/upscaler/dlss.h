@@ -104,6 +104,9 @@ inline constexpr uint32_t FIXED_FLAGS = Pssr::kReverseDepth | Pssr::kAutoExposur
 void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset);
 void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs& inputs, bool reset);
 
+// KYTY_GAME_DLSS=1: DLSS writes the picture that the game's own FSR 2 pass would have written (see gameUpscaler.cpp).
+[[nodiscard]] bool InPlaceOfGame();
+
 void Load();
 void AppendExtensions(std::vector<const char*>&                   out,
                       const std::vector<vk::ExtensionProperties>& available, bool device);

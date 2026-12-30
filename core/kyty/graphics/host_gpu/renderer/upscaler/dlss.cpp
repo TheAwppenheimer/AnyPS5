@@ -9,6 +9,8 @@
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
@@ -73,6 +75,23 @@ void Warn(std::string_view text) {
 	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS: {}; PSSR scales linearly.\n", text));
 }
 
+#if defined(KYTY_LIVE_TEST)
+// NVIDIA's own messages, the only place that names a refused input.
+void NgxMessage(const char* message, int, int) {
+	static std::atomic<uint32_t> count {0};
+	if (message == nullptr) return;
+	const std::string_view line = message;
+	for (const char* noise: {"ResourceName", "alloc (", "Telemetry", "Module not found", "failed to load (cmsid"}) {
+		if (line.find(noise) != std::string_view::npos) return;
+	}
+	if (count.fetch_add(1, std::memory_order_relaxed) < 1500) {
+		std::string text = message;
+		while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+		Log::WriteToConsoleAndLog(fmt::format("NGX: {}\n", text));
+	}
+}
+#endif
+
 void OpenCore() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	wchar_t folder[MAX_PATH];
@@ -118,6 +137,12 @@ bool Takes(const Creation& creation, const Pssr::Request& request, const Inputs&
 
 std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& request,
                                const Inputs& inputs) {
+	// Native resolution has only one possible answer, so it does not ask for the optimal settings.
+	if (const Creation native {inputs.output.width, inputs.output.height, request.flags & FIXED_FLAGS, DLAA,
+	                           inputs.output.width, inputs.output.height, inputs.output.width, inputs.output.height};
+	    Takes(native, request, inputs)) {
+		return native;
+	}
 	void* callback = nullptr;
 	if (!Succeeded(capabilities.Get("DLSSOptimalSettingsCallback", &callback)) ||
 	    callback == nullptr) {
@@ -217,8 +242,17 @@ void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs& 
 	parameters.Set("DLSS.Input.MV.Subrect.Base.Y", request.y);
 }
 
+bool InPlaceOfGame() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_GAME_DLSS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
 void Load() {
-	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS) {
+	if (!InPlaceOfGame() &&
+	    (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS)) {
 		return;
 	}
 	if (Config::GetDlssFolder().empty()) {
@@ -271,7 +305,14 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	}
 	static const std::wstring      path = Config::GetDlssFolder().wstring();
 	static const wchar_t* const    paths[] {path.c_str()};
+#if defined(KYTY_LIVE_TEST)
+	static const FeatureCommonInfo info {.paths        = paths,
+	                                     .path_count   = 1,
+	                                     .log_callback = reinterpret_cast<void*>(&NgxMessage),
+	                                     .log_level    = 2};
+#else
 	static const FeatureCommonInfo info {.paths = paths, .path_count = 1};
+#endif
 	const auto                     folder = Common::PathToString(Config::GetDlssFolder());
 	if (const auto result = g_api.init(
 	        PROJECT_ID, ENGINE_CUSTOM, "1.0", paths[0], static_cast<VkInstance>(graphics.instance),
@@ -346,6 +387,18 @@ bool Evaluate(vk::CommandBuffer command, const Feature* feature, const Pssr::Req
 	        g_api.evaluate(static_cast<VkCommandBuffer>(command), feature, g_parameters, nullptr);
 	    !Succeeded(result)) {
 		Warn(fmt::format("evaluation failed (0x{:08x})", static_cast<uint32_t>(result)));
+		const auto describe = [](const char* name, const Resource* r) {
+			if (r == nullptr) return fmt::format("{} none; ", name);
+			return fmt::format("{} view {} image {} format {} {}x{} aspect {} level {}+{} layer {}+{} type {} write {}; ", name,
+			                   r->view != nullptr, r->image != nullptr, static_cast<int>(r->format), r->width, r->height,
+			                   r->range.aspectMask, r->range.baseMipLevel, r->range.levelCount, r->range.baseArrayLayer,
+			                   r->range.layerCount, r->type, r->read_write);
+		};
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "DLSS: given: {}{}{}{}{} render {}x{} at {},{} jitter {} {} scale {} {} reset {}\n", describe("color", &inputs.color),
+		    describe("depth", &inputs.depth), describe("motion", &inputs.motion), describe("exposure", inputs.exposure),
+		    describe("output", &inputs.output), request.width, request.height, request.x, request.y, request.jitter[0],
+		    request.jitter[1], request.motion_scale[0], request.motion_scale[1], reset));
 		return false;
 	}
 	return true;

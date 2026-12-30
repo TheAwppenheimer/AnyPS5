@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -14,6 +15,9 @@
 #include <array>
 #include <mutex>
 #include <optional>
+#include <utility>
+
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
 namespace {
@@ -184,7 +188,10 @@ void RenderExecutor::CreatePssrPipeline() {
 		                      "create upscaling pipeline");
 }
 
-void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
+bool RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request, bool linear_fallback) {
+	if (!linear_fallback && !Upscaler::Enabled()) {
+		return false;
+	}
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	ShaderTextureResource input_descriptor {}, output_descriptor {};
@@ -198,8 +205,9 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	};
 	EXIT_IF(!is_2d(input_descriptor) || !is_2d(output_descriptor) ||
 	        !Pssr::IsColorFormat(input_descriptor.Format()) ||
-	        output_descriptor.Format() != Prospero::BufferFormat::k11_11_10Float ||
-	        output_descriptor.TileMode() != Prospero::TileMode::kStandard256B ||
+	        (linear_fallback &&
+	         (output_descriptor.Format() != Prospero::BufferFormat::k11_11_10Float ||
+	          output_descriptor.TileMode() != Prospero::TileMode::kStandard256B)) ||
 	        output_descriptor.BaseLevel() != 0 || output_descriptor.LastLevel() != 0 ||
 	        output_descriptor.MaxMip() != 0 || output_descriptor.BaseArray5() != 0 ||
 	        output_descriptor.Depth() != 0 || request.width == 0 || request.height == 0);
@@ -349,20 +357,35 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		    feature != nullptr) {
 			command.Custom([feature, request = request, inputs, exposure,
 			                has_exposure = dlss_bindings[2].has_value(), reset,
-			                linear](vk::CommandBuffer vk_command) {
+			                linear, linear_fallback](vk::CommandBuffer vk_command) {
 				auto replayed      = inputs;
 				auto exposure_copy = exposure;
 				replayed.exposure  = has_exposure ? &exposure_copy : nullptr;
-				if (!EvaluateUpscaler(vk_command, *feature, request, replayed, reset)) {
+				if (!EvaluateUpscaler(vk_command, *feature, request, replayed, reset) && linear_fallback) {
 					linear.Record(vk_command);
 				}
 			});
 			ResetBindings();
-			return;
+			return true;
 		}
 	}
-	command.Custom([linear](vk::CommandBuffer vk_command) { linear.Record(vk_command); });
+	if (!linear_fallback) {
+		static bool told = false;
+		if (!std::exchange(told, true)) {
+			const auto& motion_binding = dlss_bindings[1];
+			const auto  out            = output.desc.info.MipExtent(output.desc.view_info.base_level);
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "DLSS: refused: accepts {} channels {} {} {} bound {} {} render {}x{} output {}x{} motion {}\n", Dlss::Accepts(request),
+			    parameters.output_channels[0], parameters.output_channels[1], parameters.output_channels[2],
+			    dlss_bindings[0].has_value(), motion_binding.has_value(), request.width, request.height, out.width, out.height,
+			    motion_binding ? motion_binding->desc.info.extent.width : 0));
+		}
+	}
+	if (linear_fallback) {
+		command.Custom([linear](vk::CommandBuffer vk_command) { linear.Record(vk_command); });
+	}
 	ResetBindings();
+	return false;
 }
 
 }

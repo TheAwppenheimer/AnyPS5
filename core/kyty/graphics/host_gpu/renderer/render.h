@@ -197,7 +197,9 @@ public:
 	                    uint32_t thread_group_z, uint32_t mode, bool async_compute);
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
-	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
+	// Without linear_fallback the output keeps its content when no upscaler can run. True when an upscaler was recorded.
+	bool ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request, bool linear_fallback = true);
+	void ReplaceGameUpscaler(CommandBuffer& buffer, const ShaderComputeInputInfo& input_info);
 	void DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                             bool async_compute);
 	RayTracingCheck& RtCheck();
@@ -613,6 +615,10 @@ private:
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
+	std::array<uint32_t, 8>               m_game_depth {};
+	std::array<uint32_t, 8>               m_game_motion {};
+	bool                                  m_game_inputs_known  = false;
+	uint32_t                              m_game_last_upscaled = 0;
 	TableResolutions                      m_table_resolutions;
 	std::deque<TableElements>             m_retired_table_elements;
 	size_t                                m_table_element_count = 0;
