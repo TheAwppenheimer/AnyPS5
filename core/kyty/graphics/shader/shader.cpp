@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/recompiler/RayStack.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -32,6 +33,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <fmt/format.h>
 #include <xxhash.h>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -837,9 +839,36 @@ ShaderParams PrepareProgram(
 	    std::span<const uint32_t>(regs.ps_user_sgpr.value, regs.ps_regs.rsrc2.user_sgpr), data);
 }
 
+// NVIDIA has 48 KiB of shared memory, the console 64. A shorter ray stack can make the difference between shared memory and a buffer in
+// its place.
+static void FitSharedMemory(const ShaderMappedData& data, uint64_t address, uint64_t hash, ShaderComputeInputInfo& info) {
+	constexpr uint32_t HostBytes = 48u * 1024u;
+	const uint32_t     dwords    = info.lds_size_dwords;
+	if (dwords * 4u <= HostBytes) {
+		return;
+	}
+	static std::mutex                             mutex;
+	static std::unordered_map<uint64_t, uint32_t> known;
+	std::scoped_lock lock(mutex);
+	auto [found, fresh] = known.try_emplace(hash ^ (uint64_t {dwords} << 32u), 0u);
+	if (fresh) {
+		const auto stack = ShaderRecompiler::FindRayStack(
+		    {reinterpret_cast<const uint32_t*>(address), data.code_size_bytes / sizeof(uint32_t)});
+		found->second = stack ? ShaderRecompiler::ShortenedSharedDwords(*stack, dwords, HostBytes) : 0u;
+		Log::WriteToConsoleAndLog(
+		    found->second != 0 ? fmt::format("[kyty-ray-stack] cs 0x{:016x}: {} bytes of shared memory, {} with {} of {} stack levels in it\n", hash,
+		                                     dwords * 4u, found->second * 4u, ShaderRecompiler::KeptRayStackLevels(found->second), stack->levels)
+		                       : fmt::format("[kyty-ray-stack] cs 0x{:016x}: {} bytes of shared memory, kept in a buffer\n", hash, dwords * 4u));
+	}
+	if (found->second != 0) {
+		info.lds_size_dwords = found->second;
+	}
+}
+
 ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& info) {
 	const auto [data, hash] = ShaderGetMappedData(regs.cs_regs.data_addr, "ShaderGetInputInfoCS():");
 	ShaderGetStaticInputInfoCS(regs, data, info);
+	FitSharedMemory(data, regs.cs_regs.data_addr, hash, info);
 	return GetShaderParams(
 	    regs.cs_regs.data_addr, hash,
 	    std::span<const uint32_t>(regs.cs_user_sgpr.value, regs.cs_regs.user_sgpr), data);

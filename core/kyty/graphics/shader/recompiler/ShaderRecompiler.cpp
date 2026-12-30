@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/RayStack.h"
 #include "graphics/shader/recompiler/ShaderCalls.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 
@@ -542,11 +543,21 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 		handoff.opcode = Decoder::Opcode::S_ENDPGM;
 		handoff.src_count = 0;
 	} else {
+		if (options.stage == ShaderType::Compute && options.input_info.compute != nullptr) {
+			if (const auto levels = KeptRayStackLevels(options.input_info.compute->lds_size_dwords); levels != 0) {
+				const auto stack = FindRayStack(code);
+				EXIT_IF(!stack || levels >= stack->levels);
+				source.code = ShortenRayStack(code, *stack, levels);
+				code        = source.code;
+			}
+		}
 		Decoder::DecodeProgram(code, source.decoded);
 	}
 	if (source.decoded.has_swap_pc) {
 		PrepareCallTargets(source, options);
-		source.code.assign(code.begin(), code.end());
+		if (code.data() != source.code.data()) {
+			source.code.assign(code.begin(), code.end());
+		}
 		source.decoded.code = source.code;
 	}
 	if (options.stage == ShaderType::Compute) {
