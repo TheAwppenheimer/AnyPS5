@@ -821,6 +821,33 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	return result;
 }
 
+// A pixel program spills registers to LDS at its lane number times four. Its LDS is an array of the invocation here, so no
+// other lane can see the slot, and every lane may use slot 0. With the lane number each lane of a subgroup touches another
+// line of memory; a constant index lets the driver keep the values in registers. Returns the accesses changed.
+static uint32_t ShareOwnLdsSlot(IR::Program& ir, const ShaderPixelInputInfo* pixel) {
+	if (ir.stage != ShaderType::Pixel || pixel == nullptr) return 0;
+	std::vector<IR::Inst*> accesses;
+	for (auto* block: ir.blocks) {
+		for (auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (IR::SharedAccessOf(op) == IR::SharedAccess::None) continue;
+			if (op != IR::ValueOpcode::LoadSharedU32 && op != IR::ValueOpcode::WriteSharedU32) return 0;
+			const auto& memory = ir.memory_info.at(inst.Flags<IR::MemoryFlags>().index);
+			if (memory.kind != IR::ResourceKind::Lds || memory.offset % 4u != 0u || memory.secondary_offset != 0u ||
+			    memory.offset / 4u + ir.wave_size > pixel->lds_size_dwords) return 0;
+			const auto* shift = inst.Arg(0).Resolve().TryInstruction();
+			if (shift == nullptr || shift->GetOpcode() != IR::ValueOpcode::ShiftLeftLogical32) return 0;
+			const auto* lane  = shift->Arg(0).Resolve().TryInstruction();
+			const auto  bits  = shift->Arg(1).Resolve();
+			if (lane == nullptr || lane->GetOpcode() != IR::ValueOpcode::LaneId || !bits.IsImmediate() || bits.U32() != 2u) return 0;
+			accesses.push_back(&inst);
+		}
+	}
+	for (auto* inst: accesses) inst->SetArg(0, IR::Value(0u));
+	if (!accesses.empty()) IR::EliminateDeadCode(ir.blocks);
+	return static_cast<uint32_t>(accesses.size());
+}
+
 CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
                              const IR::ResourceSpecialization& specialization,
                              uint32_t push_data_start_dword) {
@@ -887,6 +914,11 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	if (IR::LowerRelativeVgprs(ir) != 0) {
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
+	}
+
+	if (const auto slots = ShareOwnLdsSlot(ir, options.input_info.pixel); slots != 0) {
+		LOGF("ShaderRecompiler %s LDS slots: hash=0x%016" PRIx64 " %u accesses use the invocation's own slot\n", stage,
+		     ir.shader_hash, slots);
 	}
 
 	IR::WaterfallLoops  waterfalls;
