@@ -610,7 +610,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		                                                              program.shader_hash);
 #endif
 		bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
-		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
+		// Shared memory in a buffer lies at the same place for every dispatch, so such a dispatch overlaps no other.
+		const bool own_memory = bindings.shared_memory.buffer != nullptr;
+		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier && !own_memory;
 		if (has_storage_writes && !chained) {
 			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		}
@@ -734,6 +736,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 		m_deferred_barrier       = true;
 		m_deferred_barrier_queue = m_guest_queue;
+		if (own_memory) {
+			FlushDeferredDispatchBarrier();
+		}
 		ResetBindings();
 		if (m_refused_fill.address != 0) {
 			m_context.GetTextureCache().NoteMetaFill(m_refused_fill.address, m_refused_fill.size,
@@ -1091,7 +1096,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                                                              program.shader_hash);
 #endif
 		const auto vk_buffer = buffer.Handle();
-		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
+		// Shared memory in a buffer lies at the same place for every dispatch, so such a dispatch overlaps no other.
+		const bool own_memory = bindings.shared_memory.buffer != nullptr;
+		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier && !own_memory;
 		if (!chained) {
 			if (HasStorageWrites(input_info, bindings, indirect_writes)) {
 				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -1137,6 +1144,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 		m_deferred_barrier       = true;
 		m_deferred_barrier_queue = m_guest_queue;
+		if (own_memory) {
+			FlushDeferredDispatchBarrier();
+		}
 		ResetBindings();
 	};
 	if (RtCheck().Sample(*compute_module, buffer)) {
