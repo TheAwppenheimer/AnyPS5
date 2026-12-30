@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -76,7 +77,7 @@ struct RenderExecutor::UpscalerFeature {
 	Dlss::Creation                     creation;
 	std::unique_ptr<Upscaler::Feature> feature;
 	bool                               created = false;
-	bool                               failed  = false;
+	std::atomic<bool>                  failed  = false;
 };
 
 RenderExecutor::~RenderExecutor() {
@@ -354,7 +355,7 @@ bool RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
 		bool reset = false;
 		if (auto* feature = readable ? UpscalerFeatureFor(request, inputs, reset) : nullptr;
-		    feature != nullptr) {
+		    feature != nullptr && (linear_fallback || !feature->failed)) {
 			command.Custom([feature, request = request, inputs, exposure,
 			                has_exposure = dlss_bindings[2].has_value(), reset,
 			                linear, linear_fallback](vk::CommandBuffer vk_command) {

@@ -700,7 +700,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 		                                   std::max(input_info.threads_num[1], 1u) *
 		                                   std::max(input_info.threads_num[2], 1u);
-		if (skipped) {
+		if (skipped || (Dlss::InPlaceOfGame() && SkipsGameUpscaler(program.shader_hash))) {
 		} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 			for (uint32_t z = 0; z < thread_group_z; ++z) {

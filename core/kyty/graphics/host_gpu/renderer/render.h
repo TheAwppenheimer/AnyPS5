@@ -200,6 +200,8 @@ public:
 	// Without linear_fallback the output keeps its content when no upscaler can run. True when an upscaler was recorded.
 	bool ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request, bool linear_fallback = true);
 	void ReplaceGameUpscaler(CommandBuffer& buffer, const ShaderComputeInputInfo& input_info);
+	// True for the dispatch whose picture DLSS replaced in the last frame.
+	[[nodiscard]] bool SkipsGameUpscaler(uint64_t shader_hash) const;
 	void DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                             bool async_compute);
 	RayTracingCheck& RtCheck();
@@ -619,6 +621,7 @@ private:
 	std::array<uint32_t, 8>               m_game_motion {};
 	bool                                  m_game_inputs_known  = false;
 	uint32_t                              m_game_last_upscaled = 0;
+	bool                                  m_game_replaced      = false;
 	TableResolutions                      m_table_resolutions;
 	std::deque<TableElements>             m_retired_table_elements;
 	size_t                                m_table_element_count = 0;
