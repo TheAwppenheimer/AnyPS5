@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -519,6 +520,7 @@ private:
 	std::unordered_map<ImageId, ImageId>              m_depth_feedback_copies;
 	std::unordered_map<ImageId, std::vector<ImageId>> m_stencil_copies;
 	ParkedImages                                      m_parked_images;
+	std::deque<std::pair<uint64_t, uint64_t>>         m_leaving;           // tick and bytes of evicted images whose memory may not be free yet
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	Common::AnnotatedMutex                            m_pending_meta_lock;
 	PendingMetaClears                                 m_pending_meta_clears KYTY_GUARDED_BY(m_pending_meta_lock);

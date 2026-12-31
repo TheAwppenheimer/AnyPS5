@@ -808,6 +808,14 @@ uint32_t Image::FirstLoadedLevel(uint32_t limit) const {
 	return limit;
 }
 
+uint64_t Image::LoadedBytes() const {
+	auto bytes = info.data.size;
+	for (uint32_t level = 0; level < backing.absent_levels && level < info.mip_layout.size(); level++) {
+		bytes -= std::min<uint64_t>(bytes, info.mip_layout[level].size);
+	}
+	return bytes;
+}
+
 uint32_t Image::AddLoadedLevels() {
 	if (backing.absent_levels != 0) {
 		m_graphics.AddImageLevels(backing, FirstLoadedLevel(backing.absent_levels));

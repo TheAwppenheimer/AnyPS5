@@ -64,6 +64,8 @@ public:
 	[[nodiscard]] uint32_t FirstLoadedLevel(uint32_t limit) const;
 	// Gives memory to levels the game has loaded by now and returns how many are still absent.
 	uint32_t AddLoadedLevels();
+	// Bytes of the levels that have memory.
+	[[nodiscard]] uint64_t LoadedBytes() const;
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer);
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,

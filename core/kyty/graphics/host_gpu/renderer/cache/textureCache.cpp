@@ -4479,6 +4479,26 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
+	// Evicted memory shows as used until the GPU is done with it. Going by the figure alone evicts far too much, textures of the
+	// running scene too. After Store::trim of VODKA Continued (crates/larp-gpu/src/mips.rs, GPL-3.0-or-later).
+	static const bool steady = [] {
+		const char* value = std::getenv("KYTY_STEADY_TEXTURES");
+		return value != nullptr && value[0] == '1';
+	}();
+	constexpr uint64_t LeavingTicks = 6;
+	constexpr uint64_t SteadyAge    = 60;
+	uint64_t           short_bytes  = 0;
+	if (steady) {
+		while (!m_leaving.empty() && m_leaving.front().first + LeavingTicks < tick) {
+			m_leaving.pop_front();
+		}
+		uint64_t leaving = 0;
+		for (const auto& entry: m_leaving) {
+			leaving += entry.second;
+		}
+		const auto wanted = m_critical_gc_memory + leaving;
+		short_bytes       = m_total_used_memory > wanted ? m_total_used_memory - wanted : 0;
+	}
 	const auto collect = [&](bool allow_aggressive) KYTY_REQUIRES(m_lock) {
 		bool     pressured  = m_total_used_memory >= m_pressure_gc_memory;
 		bool     aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
@@ -4491,11 +4511,15 @@ void TextureCache::RunGarbageCollector() {
 			age       = 8;
 			deletions = 20;
 		}
+		if (steady) {
+			age       = SteadyAge;
+			deletions = short_bytes != 0 ? 40 : 0;
+		}
 		age = std::min(age, tick);
 		std::vector<ImageId> candidates;
 		m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
 		for (const auto id: candidates) {
-			if (deletions == 0) {
+			if (deletions == 0 || (steady && short_bytes == 0)) {
 				break;
 			}
 			auto owner = m_slot_images.try_get(id);
@@ -4516,6 +4540,11 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			--deletions;
+			if (steady) {
+				const auto bytes = owner->LoadedBytes();
+				m_leaving.emplace_back(tick, bytes);
+				short_bytes -= std::min(short_bytes, bytes);
+			}
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {
@@ -4529,7 +4558,7 @@ void TextureCache::RunGarbageCollector() {
 		}
 	};
 	collect(false);
-	if (m_total_used_memory >= m_critical_gc_memory) {
+	if (!steady && m_total_used_memory >= m_critical_gc_memory) {
 		collect(true);
 	}
 	if (m_total_used_memory >= m_pressure_gc_memory) {
