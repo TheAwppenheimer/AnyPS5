@@ -554,4 +554,14 @@ HostStats HostStatsSampler::Sample() {
 	return stats;
 }
 
+uint64_t AvailableMemory() {
+#if defined(_WIN32)
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	return GlobalMemoryStatusEx(&status) != 0 ? status.ullAvailPhys : UINT64_MAX;
+#else
+	return UINT64_MAX;
+#endif
+}
+
 }

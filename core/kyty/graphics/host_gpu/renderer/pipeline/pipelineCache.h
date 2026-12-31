@@ -594,6 +594,7 @@ private:
 	std::filesystem::path         m_driver_cache_path;
 	std::mutex                    m_driver_cache_mutex;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
+	std::atomic<size_t>                   m_driver_cache_stored {0}; // bytes of the store on disk
 	std::chrono::steady_clock::time_point m_driver_cache_posted;
 	bool                          m_driver_cache_dirty = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;

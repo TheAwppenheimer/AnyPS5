@@ -13,6 +13,7 @@
 #endif
 #include "common/file.h"
 #include "common/hackNotice.h"
+#include "common/hostStats.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -69,6 +70,8 @@ constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
 constexpr auto SlowCreation             = std::chrono::seconds {5};
 constexpr auto SlowCreationSaveInterval = std::chrono::seconds {20};
 constexpr auto DriverCacheTimerPeriod   = std::chrono::milliseconds {250};
+constexpr auto DriverCacheRetryInterval = std::chrono::seconds {30};
+constexpr uint64_t DriverCacheSpareMemory = 4ull * 1024 * 1024 * 1024;
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -1862,6 +1865,7 @@ bool PipelineCache::InitializeDriverCache() {
 		m_driver_cache = nullptr;
 		return false;
 	}
+	m_driver_cache_stored = initial_data.size();
 	if (!initial_data.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
 		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
@@ -1907,6 +1911,11 @@ void PipelineCache::PostDueDriverCache() {
 		return;
 	}
 	if (const auto now = std::chrono::steady_clock::now(); now >= m_next_driver_cache_save) {
+		// The store is copied whole, 1.6 GB after a few hours of an open world. Without that room the system pages the game out.
+		if (Common::AvailableMemory() < m_driver_cache_stored.load() + DriverCacheSpareMemory) {
+			m_next_driver_cache_save = now + DriverCacheRetryInterval;
+			return;
+		}
 		m_driver_cache_dirty     = false;
 		m_driver_cache_posted    = now;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
@@ -1931,6 +1940,11 @@ void PipelineCache::WriteDriverCache() {
 	size_t               size = 0;
 	vk::Result           result;
 	std::vector<uint8_t> payload;
+	if (m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr) == vk::Result::eSuccess && size != 0 &&
+	    size == m_driver_cache_stored.load()) {
+		PipelineCacheLog("Vulkan pipeline cache: nothing new to save");
+		return;
+	}
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
 		size   = 0;
 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
@@ -1979,6 +1993,7 @@ void PipelineCache::WriteDriverCache() {
 		                 Common::PathToString(m_driver_cache_path));
 		return;
 	}
+	m_driver_cache_stored = payload.size();
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));

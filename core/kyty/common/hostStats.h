@@ -9,6 +9,9 @@
 
 namespace Common {
 
+// Bytes the system can hand out without paging, UINT64_MAX where unknown.
+[[nodiscard]] uint64_t AvailableMemory();
+
 enum class MemoryPressure { Unknown, Normal, Warning, Critical };
 enum class ThermalPressure { Unknown, Nominal, Moderate, Heavy, Critical };
 
