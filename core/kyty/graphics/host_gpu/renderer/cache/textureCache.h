@@ -365,7 +365,7 @@ private:
 		}
 	}
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info) KYTY_REQUIRES(m_lock);
+	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, uint32_t asked = 0) KYTY_REQUIRES(m_lock);
 	void                      RegisterImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      UnregisterImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      DeleteImage(ImageId id) KYTY_REQUIRES(m_lock);
@@ -400,6 +400,9 @@ private:
 	void                      RetrackHoles(Image& image);
 	[[nodiscard]] bool        UploadImageLayers(Image& image);
 	[[nodiscard]] bool        UploadLoadedLevels(Image& image);
+	// The game loads levels long before its descriptors ask for them, and drops some it no longer asks for much later. Only the
+	// levels a view can reach get memory; this gives an image the ones from level on. RefreshImage then fills them.
+	void                      AskLevels(ImageId id, uint32_t level) KYTY_REQUIRES(m_lock);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
 	void                      TrackImageDownload(ImageId id, Image& image) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,

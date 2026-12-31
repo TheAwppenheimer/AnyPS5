@@ -343,9 +343,9 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
-ImageId TextureCache::InsertImage(const ImageInfo& info) {
+ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t asked) {
 	KYTY_LIVE_WATCH("new image", info.data.address, info.data.size, 0);
-	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, asked);
 	AttachImageVersion(id);
 	RegisterImage(id);
 	return id;
@@ -1175,6 +1175,7 @@ void TextureCache::ValidateImageViewDesc(const ImageDesc& desc) const {
 
 void TextureCache::RefreshCopySource(ImageId id) {
 	auto& image = m_slot_images[id];
+	AskLevels(id, 0);
 	RefreshImage(id);
 	if (image.IsDefinitelyCpuDirty()) {
 		EXIT("TextureCache: image copy source remained CPU-dirty after refresh\n");
@@ -1300,6 +1301,7 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	KYTY_LIVE_WATCH("copy image", m_slot_images[destination_id].info.data.address, m_slot_images[destination_id].info.data.size, m_slot_images[source_id].info.data.address);
 	RefreshCopySource(source_id);
+	AskLevels(destination_id, 0);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
 	TrackImage(destination_id);
@@ -1340,6 +1342,10 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
                                 uint32_t layer) {
 	RefreshCopySource(source_id);
+	if (m_slot_images[destination_id].asked_level != 0) {
+		AskLevels(destination_id, 0);
+		RefreshImage(destination_id);
+	}
 	if (m_slot_images[destination_id].IsBufferModified()) {
 		RefreshImage(destination_id);
 	}
@@ -1842,6 +1848,25 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	}
 	destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+}
+
+static uint32_t LevelsAsked(const TextureCache::ImageDesc& desc) {
+	static const bool wanted = [] {
+		const char* value = std::getenv("KYTY_ASKED_LEVELS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return wanted && desc.type == TextureCache::BindingType::Texture ? desc.view_info.base_level : 0;
+}
+
+void TextureCache::AskLevels(ImageId id, uint32_t level) {
+	auto& image = m_slot_images[id];
+	if (level >= image.asked_level) {
+		return;
+	}
+	image.asked_level = level;
+	if (!image.IsBufferModified()) {
+		image.MarkCpuDirty();
+	}
 }
 
 // Levels the game has not loaded hold nothing: reading, untiling and copying them is wasted.
@@ -2917,6 +2942,10 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 				const auto& owner = m_slot_images[candidate];
 				if (candidate != result && owner.registered && !owner.IsCpuDirty() &&
 				    BcAlias::Matches(m_slot_images[result].info, owner.info)) {
+					if (m_slot_images[result].asked_level != 0) {
+						AskLevels(result, 0);
+						RefreshImage(result);
+					}
 					BcAlias::Resolve(*this, candidate, result);
 				}
 			}
@@ -2948,7 +2977,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			exact.valid        = true;
 		}
 		if (!result) {
-			result         = InsertImage(desc.info);
+			result         = InsertImage(desc.info, LevelsAsked(desc));
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {
@@ -3056,6 +3085,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: texture requires rediscovery before final acquisition\n");
 	}
+	AskLevels(id, desc.type == BindingType::Texture ? desc.view_info.base_level : 0);
 	RefreshImage(id);
 	if (image.info.HasStencil() &&
 	    desc.info.data.address >= image.info.stencil.address &&

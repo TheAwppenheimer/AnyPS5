@@ -147,7 +147,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	if (destination_access & WriteAccess) {
 		write_count++;
 		if (backing.absent_levels != 0 && !m_uploading) {
-			m_graphics.AddImageLevels(backing, range ? range->base_level : 0);
+			const auto first = range ? range->base_level : 0;
+			if (first < asked_level) {
+				asked_level = first;
+			}
+			m_graphics.AddImageLevels(backing, first);
 		}
 	}
 	auto& state              = backing.state;
@@ -732,7 +736,7 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 
 }
 
-Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info)
+Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info, uint32_t asked)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
@@ -772,7 +776,9 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	if (info.IsBlock() && info.IsTiled() && !info.IsVolume() && info.samples == 1 && info.resources.layers == 1 &&
 	    info.resources.levels > 1 && info.data.size >= SparseMinBytes && !info.HasMetadata() && graphics.SparseTexturesWanted()) {
 		const auto limit  = info.resources.levels - 1;
-		const auto loaded = FirstLoadedLevel(limit);
+		const auto game   = FirstLoadedLevel(limit);
+		const auto loaded = game < limit ? std::min(std::max(game, asked), limit - 1) : game;
+		asked_level       = std::min(asked, limit - 1);
 		uint64_t spared   = 0;
 		for (uint32_t level = 0; level < loaded; level++) {
 			spared += info.mip_layout[level].size;
@@ -785,6 +791,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
 	}
+	asked_level = std::min(asked_level, backing.absent_levels);
 	SetVulkanObjectNameF(
 	    graphics.device, backing.image,
 	    "Kyty.Image[guest=0x{:016x} size=0x{:x} extent={}x{}x{} format={} mips={} layers={} samples={}]",
@@ -795,7 +802,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 
 uint32_t Image::FirstLoadedLevel(uint32_t limit) const {
 	constexpr uint64_t GuestPage = 16ull * 1024;
-	for (uint32_t level = 0; level < limit; level++) {
+	for (uint32_t level = asked_level; level < limit; level++) {
 		const auto& mip   = info.mip_layout[level];
 		const auto  begin = info.data.address + mip.offset;
 		const auto  end   = begin + mip.size;
