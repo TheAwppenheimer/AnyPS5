@@ -1141,7 +1141,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			depth.load_clear_aspects = {};
 			if (depth.depth_clear_enable || meta_clear)
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-			if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
+			if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed &&
+			                                    !cache.MetaClearKeepsStencil(metadata.range.address, depth.desc.view_info.base_layer)))
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 			if (meta_clear &&
 			    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {

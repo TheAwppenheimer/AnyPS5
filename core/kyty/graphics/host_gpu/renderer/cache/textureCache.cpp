@@ -4066,13 +4066,26 @@ bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
 	return found->second.clear_mask.test(slice);
 }
 
-bool TextureCache::ClearMeta(uint64_t address) {
+bool TextureCache::MetaClearKeepsStencil(uint64_t address, uint32_t slice) {
+	Common::ScopedLock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	return found != m_surface_metas.end() && slice < found->second.stencil_kept.size() &&
+	       found->second.stencil_kept.test(slice);
+}
+
+bool TextureCache::ClearMeta(uint64_t address, bool stencil) {
 	Common::ScopedLock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end()) {
 		return false;
 	}
-	found->second.clear_mask.set();
+	auto& meta = found->second;
+	if (stencil) {
+		meta.stencil_kept.reset();
+	} else {
+		meta.stencil_kept = (meta.stencil_kept & meta.clear_mask) | ~meta.clear_mask;
+	}
+	meta.clear_mask.set();
 	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }

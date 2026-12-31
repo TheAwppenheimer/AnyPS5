@@ -97,7 +97,8 @@ public:
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
-	[[nodiscard]] bool ClearMeta(uint64_t address);
+	[[nodiscard]] bool ClearMeta(uint64_t address, bool stencil = true);
+	[[nodiscard]] bool MetaClearKeepsStencil(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool CoversMeta(uint64_t address, uint64_t size);
 	void               NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
@@ -216,6 +217,7 @@ private:
 
 	struct MetaDataInfo {
 		std::bitset<8192> clear_mask;
+		std::bitset<8192> stencil_kept;
 		ImageId owner;
 	};
 

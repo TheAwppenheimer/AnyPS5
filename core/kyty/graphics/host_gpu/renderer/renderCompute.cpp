@@ -160,6 +160,39 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	return clears;
 }
 
+static bool MaskedDepthClearsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_MASKED_DEPTH_CLEARS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+// A fill that keeps some bits of every element: new = (old & mask) | value, both four words in the user data after the buffer. On HTile it
+// clears the depth, and the stencil only when the mask drops the stencil bits too. The dispatch still runs.
+static void NoteMaskedMetaClear(const ShaderComputeInputInfo& input, std::span<const uint32_t> user, TextureCache& cache, uint32_t threads_x,
+                                uint32_t threads_y, uint32_t threads_z, uint32_t mode) {
+	constexpr uint64_t MaskedFill = 0xd3ade27be29ef68eull;
+	constexpr uint32_t DepthBits = 0xfu, StencilBits = 0x300u;
+	const auto&        resources = *input.stage.resources;
+	if (input.stage.module->info.shader_hash != MaskedFill || !MaskedDepthClearsEnabled() || resources.buffers.size() != 1 || user.size() < 12 ||
+	    mode != 0x61u || !input.dispatch_thread_dimensions || threads_y != 1 || threads_z != 1) {
+		return;
+	}
+	const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
+	if (descriptor.Stride() != 16 || threads_x < descriptor.NumRecords() ||
+	    !cache.CoversMeta(descriptor.Base48(), descriptor.GetSize())) {
+		return;
+	}
+	uint32_t left = 0;
+	for (uint32_t i = 0; i < 4; i++) {
+		left |= user[4 + i] | user[8 + i];
+	}
+	if ((left & DepthBits) == 0) {
+		(void)cache.ClearMeta(descriptor.Base48(), (left & StencilBits) == 0);
+	}
+}
+
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                               uint32_t group_y, uint32_t group_z, uint32_t mode,
                               ShaderBufferResource& resolved_descriptor, uint32_t& resolved_clear,
@@ -545,6 +578,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		return;
 	}
 
+	NoteMaskedMetaClear(input_info, std::span<const uint32_t>(cs_regs.cs_user_sgpr.value), m_context.GetTextureCache(), thread_group_x, thread_group_y,
+	                    thread_group_z, mode);
 	if (use_thread_dimensions) {
 		thread_group_x = input_info.workgroup_counts[0];
 		thread_group_y = input_info.workgroup_counts[1];
