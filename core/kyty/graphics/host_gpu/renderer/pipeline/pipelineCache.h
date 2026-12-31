@@ -844,7 +844,7 @@ private:
 	void WriteDriverCache();
 
 	void WarmUp(const std::filesystem::path& path, bool driver_cache_restored);
-	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header);
+	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header, const std::filesystem::path& path = {});
 	struct StoreRecord;
 	bool ReadRecord(std::span<const uint8_t> frame, StoreRecord& record) const;
 	bool AddRecord(StoreRecord& record) KYTY_REQUIRES(m_program_lock);

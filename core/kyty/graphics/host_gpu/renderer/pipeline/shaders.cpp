@@ -272,7 +272,7 @@ class GraphicsPipelineState {
 public:
 	GraphicsPipelineState(GraphicContext& graphics, const GraphicsPipelineKey& key,
 	                      const std::array<const ShaderModule*, 4>& stages, bool native_bindings,
-	                      bool generated_shaders)
+	                      bool generated_shaders, bool with_code = true)
 	    : m_graphics(graphics), m_key(key), m_stages(stages) {
 		const auto& rendering     = key.rendering;
 		const auto& vertex_input  = key.vertex_input;
@@ -300,8 +300,12 @@ public:
 
 		for (const auto* stage: stages) {
 			if (stage != nullptr) {
+				if (with_code) {
+					stage_modules[shader_stage_count].emplace(*stage, graphics.device);
+				}
+				const auto handle = with_code ? stage_modules[shader_stage_count]->Handle() : stage->module;
 				shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-				                                       .module = stage->module,
+				                                       .module = handle,
 				                                       .pName  = "main"};
 			}
 		}
@@ -555,6 +559,7 @@ public:
 	vk::ShaderModule                           tess_eval_shader_module    = nullptr;
 	vk::ShaderModule                           task_module                = nullptr;
 	std::array<vk::PipelineShaderStageCreateInfo, 6> shader_stages {};
+	std::array<std::optional<StageModule>, 4>        stage_modules;
 	uint32_t                                         shader_stage_count = 0;
 	vk::VertexInputAttributeDescription input_attr[ShaderVertexInputInfo::RES_MAX] {};
 	vk::VertexInputBindingDescription   input_desc[ShaderVertexInputInfo::RES_MAX] {};
@@ -599,7 +604,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 void CreateGraphicsPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                   const GraphicsPipelineKey&                 key,
                                   const std::array<const ShaderModule*, 4>& stages) {
-	GraphicsPipelineState state(graphics, key, stages, pipeline.native_bindings, false);
+	GraphicsPipelineState state(graphics, key, stages, pipeline.native_bindings, false, false);
 	state.ApplyLayout(pipeline);
 }
 
@@ -880,7 +885,12 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
+#if defined(ANYPS5_KYTY)
+	const StageModule code(module, graphics.device);
+	comp_shader_stage_info.module = code.Handle();
+#else
 	comp_shader_stage_info.module = module.module;
+#endif
 	comp_shader_stage_info.pName  = "main";
 	const auto wave_size = module.info.wave_size;
 	if (graphics.compute_subgroup_size_control_enabled &&

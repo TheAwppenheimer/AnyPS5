@@ -1,11 +1,14 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 
+#include "common/assert.h"
+#include "common/file.h"
 #include "common/parallelFor.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstring>
 #include <xxhash.h>
 #if defined(ANYPS5_KYTY)
@@ -127,7 +130,64 @@ struct PipelineCache::StoreRecord {
 	ShaderTessellationInputInfo        layout;
 };
 
-size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header) {
+#if defined(ANYPS5_KYTY)
+StageModule::StageModule(const ShaderModule& module, vk::Device device): m_device(device), m_handle(module.module) {
+	if (m_handle != nullptr || module.stored.path == nullptr) {
+		return;
+	}
+	const auto&          stored = module.stored;
+	std::vector<uint8_t> bytes(stored.size);
+	uint32_t             read = 0;
+	if (Common::File file; file.Open(*stored.path, Common::File::Mode::Read)) {
+		file.Seek(stored.offset);
+		file.Read(bytes.data(), stored.size, &read);
+	}
+	Frame                 frame;
+	std::vector<uint8_t>  raw, plan;
+	std::vector<uint32_t> spirv, plain_spirv;
+	bool                  complete = read == stored.size && read >= sizeof(frame);
+	if (complete) {
+		std::memcpy(&frame, bytes.data(), sizeof(frame));
+		complete = frame.compressed_size == stored.size - sizeof(frame) &&
+		           DecodeShaderStoreFrame(frame, std::span<const uint8_t>(bytes).subspan(sizeof(frame)), raw);
+	}
+	if (complete) {
+		Reader           reader {raw};
+		Record           type = Record::Module;
+		ShaderProgramKey key;
+		ShaderModule     record;
+		IoAll(reader, type);
+		complete = type == Record::Module;
+		if (complete) {
+			IoStoreModule(reader, key, record, plan, spirv, plain_spirv);
+			complete = reader.ok && reader.bytes.empty();
+		}
+	}
+	const auto& code = stored.plain ? plain_spirv : spirv;
+	if (!complete || code.empty()) {
+		EXIT("shader store: module 0x%016" PRIx64 " could not be read again\n", module.id);
+	}
+	m_handle = CompileSPV(code, device);
+	m_owned  = true;
+}
+
+StageModule::~StageModule() {
+	if (m_owned) {
+		m_device.destroyShaderModule(m_handle, nullptr);
+	}
+}
+
+static bool ShadersFromDisk() {
+	static const bool wanted = [] {
+		const char* value = std::getenv("KYTY_SHADERS_FROM_DISK");
+		return value == nullptr || value[0] != '0';
+	}();
+	return wanted;
+}
+#endif
+
+size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header,
+                                          [[maybe_unused]] const std::filesystem::path& path) {
 	AssumeProgramsConfined();
 	auto       records  = bytes;
 	const bool reusable =
@@ -146,6 +206,16 @@ size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::s
 		}
 		std::vector<StoreRecord> loaded(frames.size());
 		std::vector<uint8_t>     read(frames.size());
+#if defined(ANYPS5_KYTY)
+		if (!path.empty() && ShadersFromDisk()) {
+			const auto shared = std::make_shared<const std::filesystem::path>(path);
+			for (size_t i = 0; i < frames.size(); i++) {
+				loaded[i].module.stored = {.path   = shared,
+				                           .offset = static_cast<uint64_t>(frames[i].data() - bytes.data()),
+				                           .size   = static_cast<uint32_t>(frames[i].size())};
+			}
+		}
+#endif
 		Common::ParallelFor(frames.size(), [&](size_t i) { read[i] = ReadRecord(frames[i], loaded[i]) ? 1 : 0; });
 		size_t kept = 0;
 		while (kept < frames.size() && read[kept] != 0 && AddRecord(loaded[kept])) {
@@ -183,7 +253,14 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, StoreRecord
 				return false;
 			}
 			record.plan_loaded = ShaderRecompiler::IR::LoadResourcePlan(plan, record.plan);
-			module.module      = CompileSPV(spirv, m_graphics.device);
+#if defined(ANYPS5_KYTY)
+			const bool from_disk = module.stored.path != nullptr;
+#else
+			const bool from_disk = false;
+#endif
+			if (!from_disk) {
+				module.module = CompileSPV(spirv, m_graphics.device);
+			}
 			module.spirv_words = static_cast<uint32_t>(spirv.size());
 			if (!plain_spirv.empty()) {
 				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device);

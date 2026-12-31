@@ -80,7 +80,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
 	    Common::ParallelThreads()));
 
-	const auto kept = RestoreStoreRecords(bytes, header);
+	const auto kept = RestoreStoreRecords(bytes, header, path);
 	if (kept == 0 && existed) {
 		const auto reason = read_store ? StoreMismatch(bytes, header, stamp) : "could not read the store";
 		Log::WriteToConsoleAndLog(fmt::format("Shader cache: replacing {}: {}\n", Common::PathToString(path), reason));

@@ -1315,7 +1315,7 @@ ShaderModule* PipelineCache::ServeComputeVariant(Program& program, uint32_t push
 	const auto& plan     = program.resource_plan;
 	const auto  eligible = [&](const ShaderModule& candidate) {
 		const auto& layout = candidate.info.bindings;
-		return &candidate != exact && !candidate.shared_variant && candidate.module != nullptr &&
+		return &candidate != exact && !candidate.shared_variant && candidate.HasCode() &&
 		       layout.push_data_start_dword ==
 		           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords());
 	};

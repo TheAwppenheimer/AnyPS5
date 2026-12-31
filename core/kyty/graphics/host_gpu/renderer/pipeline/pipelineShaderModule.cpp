@@ -289,9 +289,16 @@ std::shared_ptr<const ShaderModule> MakePlainModule(const ShaderModule&       mo
                                                     vk::Device                device) {
 	auto plain = std::make_shared<ShaderModule>();
 	plain->id     = module.id ^ PlainModuleIdXor;
-	plain->module = CompileSPV(spirv, device);
-	if (plain->module == nullptr) {
-		return nullptr;
+#if defined(ANYPS5_KYTY)
+	plain->stored       = module.stored;
+	plain->stored.plain = true;
+	if (plain->stored.path == nullptr)
+#endif
+	{
+		plain->module = CompileSPV(spirv, device);
+		if (plain->module == nullptr) {
+			return nullptr;
+		}
 	}
 	plain->info            = module.info;
 	plain->specialization  = module.specialization;
