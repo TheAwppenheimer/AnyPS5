@@ -398,6 +398,7 @@ private:
 	void                      UntrackImagePages(Image& image, uint64_t begin, uint64_t end);
 	void                      RetrackHoles(Image& image);
 	[[nodiscard]] bool        UploadImageLayers(Image& image);
+	[[nodiscard]] bool        UploadLoadedLevels(Image& image);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
 	void                      TrackImageDownload(ImageId id, Image& image) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,

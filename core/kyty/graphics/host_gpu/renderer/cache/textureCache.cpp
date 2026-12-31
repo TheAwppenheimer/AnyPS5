@@ -1844,6 +1844,30 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 }
 
+// Levels the game has not loaded hold nothing: reading, untiling and copying them is wasted.
+bool TextureCache::UploadLoadedLevels(Image& image) {
+	if (image.backing.absent_levels == 0 || image.IsBufferModified() || image.depth_id) {
+		return false;
+	}
+	const auto absent = image.AddLoadedLevels();
+	const auto part   = image.info.WithoutLevels(absent);
+	if (!part) {
+		return false;
+	}
+	const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(part->data.address, part->data.size);
+	if (source == nullptr) {
+		EXIT("TextureCache: failed to obtain image upload source\n");
+	}
+	const auto linear = m_tiler.Detile(source->Handle(), source_offset, *part);
+	auto       copies = part->BufferCopies(linear.offset);
+	for (auto& copy: copies) {
+		copy.imageSubresource.mipLevel += absent;
+	}
+	image.Upload(copies, linear.buffer, linear.offset, linear.size);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	return true;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	TrackImage(id);
@@ -1861,6 +1885,10 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	if (upload && image.IsPartiallyCpuDirty() && UploadImageLayers(image)) {
+		image.RefreshComplete();
+		return;
+	}
+	if (upload && UploadLoadedLevels(image)) {
 		image.RefreshComplete();
 		return;
 	}

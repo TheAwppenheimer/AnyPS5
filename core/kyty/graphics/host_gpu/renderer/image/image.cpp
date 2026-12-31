@@ -15,11 +15,14 @@
 #include <atomic>
 #include <cstdint>
 #include <fmt/format.h>
+#include <iterator>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
 
 namespace {
+
+constexpr uint64_t SparseMinBytes = 1024ull * 1024;
 
 [[nodiscard]] vk::ImageType HostImageType(Prospero::ImageType type) {
 	switch (type) {
@@ -143,6 +146,9 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	    vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eMemoryWrite;
 	if (destination_access & WriteAccess) {
 		write_count++;
+		if (backing.absent_levels != 0 && !m_uploading) {
+			m_graphics.AddImageLevels(backing, range ? range->base_level : 0);
+		}
 	}
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
@@ -287,6 +293,17 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
                    uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	std::vector<vk::BufferImageCopy> present;
+	if (backing.absent_levels != 0) {
+		m_graphics.AddImageLevels(backing, FirstLoadedLevel(backing.absent_levels));
+		std::ranges::copy_if(copies, std::back_inserter(present), [this](const vk::BufferImageCopy& copy) {
+			return copy.imageSubresource.mipLevel >= backing.absent_levels;
+		});
+		if (present.empty()) {
+			return;
+		}
+		copies = present;
+	}
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
@@ -298,9 +315,11 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	buffer_barrier.buffer              = buffer;
 	buffer_barrier.offset              = offset;
 	buffer_barrier.size                = size;
+	m_uploading = true;
 	const auto image_barriers =
 	    GetBarriers(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
 	                vk::PipelineStageFlagBits2::eCopy, {});
+	m_uploading = false;
 	vk::DependencyInfo dependency {};
 	dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
 	dependency.bufferMemoryBarrierCount = 1;
@@ -749,7 +768,19 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     static_cast<vk::ImageCreateFlags::MaskType>(create.flags), info.samples);
 	}
 
-	if (!graphics.CreateImage(create, backing)) {
+	uint32_t absent = 0;
+	if (info.IsBlock() && info.IsTiled() && !info.IsVolume() && info.samples == 1 && info.resources.layers == 1 &&
+	    info.resources.levels > 1 && info.data.size >= SparseMinBytes && !info.HasMetadata() && graphics.SparseTexturesWanted()) {
+		const auto limit  = info.resources.levels - 1;
+		const auto loaded = FirstLoadedLevel(limit);
+		uint64_t spared   = 0;
+		for (uint32_t level = 0; level < loaded; level++) {
+			spared += info.mip_layout[level].size;
+		}
+		// Nothing loaded at all is a texture on its way in, not one that stays small.
+		absent = loaded < limit && spared >= SparseMinBytes ? loaded : 0;
+	}
+	if ((absent == 0 || !graphics.CreateSparseImage(create, absent, backing)) && !graphics.CreateImage(create, backing)) {
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
@@ -760,6 +791,28 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	    info.data.address, info.data.size, info.extent.width, info.extent.height, info.extent.depth,
 	    static_cast<uint32_t>(info.pixel_format), info.resources.levels, info.resources.layers,
 	    info.samples);
+}
+
+uint32_t Image::FirstLoadedLevel(uint32_t limit) const {
+	constexpr uint64_t GuestPage = 16ull * 1024;
+	for (uint32_t level = 0; level < limit; level++) {
+		const auto& mip   = info.mip_layout[level];
+		const auto  begin = info.data.address + mip.offset;
+		const auto  end   = begin + mip.size;
+		for (auto page = Common::AlignDown(begin, GuestPage); page < end; page += GuestPage) {
+			if (LibKernel::Memory::IsBackingReadable(std::max(page, begin), 1)) {
+				return level;
+			}
+		}
+	}
+	return limit;
+}
+
+uint32_t Image::AddLoadedLevels() {
+	if (backing.absent_levels != 0) {
+		m_graphics.AddImageLevels(backing, FirstLoadedLevel(backing.absent_levels));
+	}
+	return backing.absent_levels;
 }
 
 uint64_t Image::HashGuestEdges() const {

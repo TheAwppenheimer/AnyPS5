@@ -60,6 +60,10 @@ public:
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,
 	                                   std::optional<ImageSubresourceRange> range);
+	// The first level the game has memory for, at most limit.
+	[[nodiscard]] uint32_t FirstLoadedLevel(uint32_t limit) const;
+	// Gives memory to levels the game has loaded by now and returns how many are still absent.
+	uint32_t AddLoadedLevels();
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer);
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
@@ -267,6 +271,7 @@ private:
 	bool              m_cpu_dirty       = false;
 	bool              m_maybe_cpu_dirty = false;
 	bool              m_partial_dirty   = false;
+	bool              m_uploading       = false; // Upload adds the levels it needs itself
 	std::vector<std::pair<uint64_t, uint64_t>> m_dirty_ranges;
 	bool              m_gpu_modified    = false;
 	bool              m_buffer_modified = false;

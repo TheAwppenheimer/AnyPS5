@@ -745,6 +745,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                            graphics.physical_device_properties.sparseProperties.residencyNonResidentStrict;
 	device_features.sparseBinding         = sparse_buffers;
 	device_features.sparseResidencyBuffer = sparse_buffers;
+	const bool sparse_images = sparse_buffers && supported2.features.sparseResidencyImage2D &&
+	                           graphics.physical_device_properties.sparseProperties.residencyStandard2DBlockShape;
+	device_features.sparseResidencyImage2D = sparse_images;
 	device_features.shaderInt64 = VK_TRUE;
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
@@ -788,6 +791,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 			const bool sparse = sparse_buffers && families[family].queueCount > 1 &&
 			                    (flags & vk::QueueFlagBits::eSparseBinding);
 			graphics.sparse_binding_enabled = sparse;
+			graphics.sparse_images_enabled  = sparse && sparse_images;
 			queue_create_infos[queue_create_count++] = {.queueFamilyIndex = family,
 			                                            .queueCount       = sparse ? 2u : 1u,
 			                                            .pQueuePriorities = readback_priorities.data()};

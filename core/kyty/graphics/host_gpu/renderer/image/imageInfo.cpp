@@ -475,6 +475,34 @@ ImageInfo::LayerRunLayout ImageInfo::LayerRunLinearLayout(uint32_t count) const 
 	return layout;
 }
 
+std::optional<ImageInfo> ImageInfo::WithoutLevels(uint32_t first) const {
+	if (first == 0 || first >= resources.levels || resources.levels > mip_layout.size() || resources.layers != 1 || IsVolume() ||
+	    !IsTiled() || samples != 1) {
+		return std::nullopt;
+	}
+	uint64_t end           = 0;
+	uint64_t linear_offset = UINT64_MAX;
+	for (uint32_t level = first; level < resources.levels; ++level) {
+		end           = std::max(end, Add(mip_layout[level].offset, mip_layout[level].size));
+		linear_offset = std::min(linear_offset, mip_layout[level].linear_offset);
+	}
+	if (end == 0 || end >= data.size) {
+		return std::nullopt;
+	}
+	ImageInfo part = *this;
+	part.extent    = MipExtent(first);
+	part.data.size = end;
+	part.resources.levels -= first;
+	part.first_tail_level -= std::min(first, first_tail_level);
+	for (uint32_t level = 0; level < part.mip_layout.size(); ++level) {
+		part.mip_layout[level] = level < part.resources.levels ? mip_layout[first + level] : ImageMipInfo {};
+		if (level < part.resources.levels) {
+			part.mip_layout[level].linear_offset -= linear_offset;
+		}
+	}
+	return part;
+}
+
 std::vector<vk::BufferImageCopy> ImageInfo::BufferCopiesLayers(uint32_t first, uint32_t count,
                                                                uint64_t buffer_offset) const {
 	EXIT_IF(!LayersTransferable() || count == 0 || first >= resources.layers ||

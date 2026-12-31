@@ -99,7 +99,10 @@ void SparseTable::AddChunk() {
 	command.fillBuffer(chunk.buffer, 0, ChunkBytes, 0);
 	EXIT_IF(command.end() != vk::Result::eSuccess);
 	const vk::SubmitInfo submit {.commandBufferCount = 1, .pCommandBuffers = &command};
-	EXIT_IF(m_graphics.sparse_queue.submit(1, &submit, m_fence) != vk::Result::eSuccess);
+	{
+		std::lock_guard lock(m_graphics.sparse_queue_mutex);
+		EXIT_IF(m_graphics.sparse_queue.submit(1, &submit, m_fence) != vk::Result::eSuccess);
+	}
 	WaitForFence();
 	m_chunks.push_back(chunk);
 	m_used = 0;
@@ -124,7 +127,11 @@ void SparseTable::Require(uint64_t offset, uint64_t size) {
 		                                   .memoryOffset   = chunk.offset + m_used};
 		const vk::SparseBufferMemoryBindInfo buffer {.buffer = m_buffer, .bindCount = 1, .pBinds = &bind};
 		const vk::BindSparseInfo             info {.bufferBindCount = 1, .pBufferBinds = &buffer};
-		const auto                           result = m_graphics.sparse_queue.bindSparse(1, &info, m_fence);
+		vk::Result                           result;
+		{
+			std::lock_guard lock(m_graphics.sparse_queue_mutex);
+			result = m_graphics.sparse_queue.bindSparse(1, &info, m_fence);
+		}
 		if (result != vk::Result::eSuccess) {
 			EXIT("SparseTable: vkQueueBindSparse failed: %s\n", vk::to_string(result).c_str());
 		}

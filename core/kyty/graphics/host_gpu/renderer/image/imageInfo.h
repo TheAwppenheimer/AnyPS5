@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -100,6 +101,8 @@ struct ImageInfo {
 		std::array<uint64_t, 16> offsets {};
 		uint64_t                 size = 0;
 	};
+	// The same texture without its first levels, if those come last in memory.
+	[[nodiscard]] std::optional<ImageInfo> WithoutLevels(uint32_t first) const;
 	[[nodiscard]] bool           LayersTransferable() const;
 	[[nodiscard]] LayerRunLayout LayerRunLinearLayout(uint32_t count) const;
 	[[nodiscard]] std::vector<vk::BufferImageCopy> BufferCopiesLayers(uint32_t first, uint32_t count,

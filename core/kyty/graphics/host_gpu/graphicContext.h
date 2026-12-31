@@ -76,7 +76,9 @@ struct GraphicContext {
 	vk::Queue                          readback_queue  = nullptr;
 	uint32_t                           readback_family = static_cast<uint32_t>(-1);
 	bool                               sparse_binding_enabled = false; // readback_family has a second queue for sparse_queue
-	vk::Queue                          sparse_queue           = nullptr; // only for the memory of SparseTable
+	bool                               sparse_images_enabled  = false; // textures can leave levels without memory
+	std::mutex                         sparse_queue_mutex;
+	vk::Queue                          sparse_queue           = nullptr; // binds memory to SparseTable and textures
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -144,6 +146,11 @@ struct GraphicContext {
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// A texture whose first absent_levels levels get no memory. False: make an ordinary one. KYTY_SPARSE_TEXTURES=0 turns it off.
+	[[nodiscard]] bool     SparseTexturesWanted() const;
+	[[nodiscard]] bool     CreateSparseImage(const vk::ImageCreateInfo& info, uint32_t absent_levels, VulkanImage& image);
+	// Gives the absent levels from first_level on their memory. The GPU may use the image meanwhile.
+	void                   AddImageLevels(VulkanImage& image, uint32_t first_level);
 	// KYTY_MEMORY_POOLS=0 leaves the placement to VMA's default pools, without priorities.
 	[[nodiscard]] static bool MemoryPoolsWanted();
 	// Card memory for a buffer, from the shared blocks for buffers or as an allocation of its own.
@@ -163,6 +170,9 @@ private:
 	                                     VkBuffer buffer, VkImage image, VmaAllocation& allocation);
 	[[nodiscard]] vk::Result CreateDeviceImage(const vk::ImageCreateInfo& info, VkImage& image,
 	                                           VmaAllocation& allocation);
+	[[nodiscard]] vk::Result FindMemoryPool(uint32_t type, MemoryClass memory_class, VmaPool& pool);
+	[[nodiscard]] vk::Result BindImageLevels(VulkanImage& image, uint32_t first_level, uint32_t end_level, bool tail,
+	                                         VmaAllocation& allocation);
 	bool     m_memory_override_enabled = false;
 	uint64_t m_memory_budget_override  = 0;
 	uint64_t m_memory_usage_override   = 0;
@@ -200,6 +210,8 @@ struct VulkanImage {
 	std::vector<VulkanImageState> subresource_states;
 	VmaAllocation                allocation = nullptr;
 	bool recyclable = false;
+	uint32_t                   absent_levels = 0; // the first levels of a sparse image that have no memory
+	std::vector<VmaAllocation> added_levels;
 };
 
 
