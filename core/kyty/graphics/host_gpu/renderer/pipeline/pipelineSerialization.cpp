@@ -142,10 +142,10 @@ StageModule::StageModule(const ShaderModule& module, vk::Device device): m_devic
 		file.Seek(stored.offset);
 		file.Read(bytes.data(), stored.size, &read);
 	}
-	Frame                 frame;
-	std::vector<uint8_t>  raw, plan;
-	std::vector<uint32_t> spirv, plain_spirv;
-	bool                  complete = read == stored.size && read >= sizeof(frame);
+	Frame                              frame;
+	std::vector<uint8_t>               raw, plan;
+	std::vector<uint32_t>              spirv, plain_spirv;
+	bool                               complete = read == stored.size && read >= sizeof(frame);
 	if (complete) {
 		std::memcpy(&frame, bytes.data(), sizeof(frame));
 		complete = frame.compressed_size == stored.size - sizeof(frame) &&

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_LODSTATSREPORT_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -17,8 +18,10 @@ constexpr uint32_t NoCounterFlag = 0x8000u;
 	return ((tsharp[5] >> 25u) & 1u) != 0u;
 }
 
+inline std::atomic<bool> CountersOff {false}; // live test: textures without counters
+
 [[nodiscard]] inline uint32_t ImageField(const uint32_t* tsharp) {
-	if (!HasCounter(tsharp)) {
+	if (!HasCounter(tsharp) || CountersOff.load(std::memory_order_relaxed)) {
 		return NoCounterFlag;
 	}
 	const uint32_t id         = tsharp[6] & 0xffu;

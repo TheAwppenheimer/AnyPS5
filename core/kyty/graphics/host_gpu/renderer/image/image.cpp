@@ -736,7 +736,8 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 
 }
 
-Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info, uint32_t asked)
+Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info, uint32_t hold,
+             uint32_t asked)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
@@ -773,13 +774,16 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	}
 
 	uint32_t absent = 0;
+	uint32_t held   = 0;
 	if (info.IsBlock() && info.IsTiled() && !info.IsVolume() && info.samples == 1 && info.resources.layers == 1 &&
 	    info.resources.levels > 1 && info.data.size >= SparseMinBytes && !info.HasMetadata() && graphics.SparseTexturesWanted()) {
 		const auto limit  = info.resources.levels - 1;
 		const auto game   = FirstLoadedLevel(limit);
-		const auto loaded = game < limit ? std::min(std::max(game, asked), limit - 1) : game;
+		const auto wanted = std::max(game, hold);
+		const auto loaded = game < limit ? std::min(std::max(wanted, asked), limit - 1) : game;
+		held              = game < limit && hold > game ? std::min(hold, limit - 1) : 0;
 		asked_level       = std::min(asked, limit - 1);
-		uint64_t spared   = 0;
+		uint64_t   spared = 0;
 		for (uint32_t level = 0; level < loaded; level++) {
 			spared += info.mip_layout[level].size;
 		}
@@ -791,6 +795,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
 	}
+	held_levels = held != 0 ? std::min(held, backing.absent_levels) : 0;
 	asked_level = std::min(asked_level, backing.absent_levels);
 	SetVulkanObjectNameF(
 	    graphics.device, backing.image,
@@ -802,7 +807,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 
 uint32_t Image::FirstLoadedLevel(uint32_t limit) const {
 	constexpr uint64_t GuestPage = 16ull * 1024;
-	for (uint32_t level = asked_level; level < limit; level++) {
+	for (uint32_t level = std::max(held_levels, asked_level); level < limit; level++) {
 		const auto& mip   = info.mip_layout[level];
 		const auto  begin = info.data.address + mip.offset;
 		const auto  end   = begin + mip.size;

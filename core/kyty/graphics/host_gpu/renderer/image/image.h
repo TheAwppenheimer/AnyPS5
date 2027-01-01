@@ -50,8 +50,9 @@ struct ImageBinding {
 
 class Image final {
 public:
+	// hold: this many of the first levels wait, see TextureCache::SharpenImages.
 	// asked: the first level a view asks for, see TextureCache::AskLevels.
-	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info, uint32_t asked = 0);
+	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info, uint32_t hold = 0, uint32_t asked = 0);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
@@ -252,6 +253,7 @@ public:
 	std::atomic<uint32_t> heap_refs {0};
 	uint64_t         lru_tick           = 0;
 	uint32_t         table_pins         = 0;
+	uint32_t         held_levels        = 0; // first levels that have no content yet, views leave them out
 	uint32_t         asked_level        = 0; // levels before it have content in guest memory that no view has asked for
 	uint64_t         readback_begin     = 0;
 	uint64_t         readback_end       = 0;

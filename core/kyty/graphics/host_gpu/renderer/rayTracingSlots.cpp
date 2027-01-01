@@ -797,6 +797,22 @@ void RayTracing::InitializeSlots() {
 	     static_cast<unsigned long long>(m_budget >> 20u));
 }
 
+#if defined(KYTY_LIVE_TEST)
+void RayTracing::ListMemory(std::vector<LiveTest::MemoryUser>& users) {
+	m_arena.ListMemory(users);
+	for (const auto& [buffer, name]: std::initializer_list<std::pair<const Buffer*, const char*>> {
+	         {m_hle_tlas_scratch.get(), "rt hle scratch"}, {m_hle_jobs.get(), "rt hle jobs"}, {m_hle_pool.get(), "rt hle pool"},
+	         {m_hle_state.get(), "rt hle state"}, {m_walk_state.get(), "rt walk"}, {m_queue.get(), "rt queue"},
+	         {m_instance_nodes.get(), "rt nodes"}, {m_instances.get(), "rt instances"}, {m_table.get(), "rt table"},
+	         {m_slots.get(), "rt slots"}, {m_missing.get(), "rt missing"}, {m_context_table.get(), "rt context"},
+	         {m_pool.get(), "rt pool"}, {m_verify_list.get(), "rt verify"}, {m_changed.get(), "rt changed"}, {m_jobs.get(), "rt jobs"},
+	         {m_layouts.get(), "rt layouts"}, {m_build_scratch.get(), "rt scratch"}, {m_tlas_storage.get(), "rt tlas"},
+	         {m_upload.get(), "rt upload"}}) {
+		if (buffer != nullptr && buffer->Allocation() != nullptr) users.push_back({buffer->Allocation(), name, 0, buffer->Size(), 0});
+	}
+}
+#endif
+
 void RayTracing::DestroySlots() {
 	if (!m_enabled) {
 		return;

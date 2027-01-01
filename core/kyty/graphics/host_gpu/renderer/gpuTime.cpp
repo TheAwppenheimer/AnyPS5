@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -10,6 +11,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +21,8 @@
 #include <deque>
 #include <filesystem>
 #include <fmt/format.h>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <stop_token>
 #include <string>
@@ -78,7 +82,70 @@ struct Row {
 	uint64_t ticks = 0;
 };
 
+#if defined(KYTY_LIVE_TEST)
+constexpr size_t IdleCount   = static_cast<size_t>(Idle::Count);
+constexpr size_t SubmitNotes = 16384;
+
+struct SubmitNote {
+	uint64_t                       tick     = 0;
+	int64_t                        enqueued = 0;
+	int64_t                        queued   = 0;
+	std::array<int64_t, IdleCount> waited {};
+	const char*                    site = "-";
+};
+
+struct SubmitLog {
+	std::array<SubmitNote, SubmitNotes> notes;
+	std::array<int64_t, IdleCount>      waited {};
+};
+
+SubmitLog& GetSubmitLog() {
+	static auto* log = new SubmitLog;
+	return *log;
+}
+
+int64_t Clock() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct GapRow {
+	uint64_t count     = 0;
+	uint64_t work      = 0;
+	double   total     = 0;
+	double   execution = 0;
+	double   recording = 0;
+
+	void Add(double gap, double late, double record, uint64_t operations) {
+		count++;
+		work += operations;
+		total += gap;
+		execution += late;
+		recording += record;
+	}
+};
+
+struct OutsideRow {
+	uint64_t                                   count = 0;
+	uint64_t                                   ticks = 0;
+	std::array<uint64_t, RecordedKinds::Count> kinds {};
+};
+
+constexpr std::array<double, 8> GapLengths {2e4, 5e4, 1e5, 2e5, 5e5, 1e6, 3e6, 1e18};
+
+struct GapTotals {
+	GapRow                                all;
+	std::array<double, IdleCount>         waited {};
+	std::array<GapRow, GapLengths.size()> lengths {};
+	std::map<std::string, GapRow>         sites;
+	std::map<uint32_t, GapRow>            markers;
+	std::map<uint32_t, OutsideRow>        outside;
+};
+#endif
+
 struct Totals {
+#if defined(KYTY_LIVE_TEST)
+	GapTotals gaps;
+#endif
 	uint64_t draw_ticks     = 0;
 	uint64_t dispatch_ticks = 0;
 	uint64_t outside_ticks  = 0;
@@ -183,6 +250,42 @@ double Ms(const State& s, uint64_t ticks) {
 	return static_cast<double>(ticks) * s.ns_per_tick / 1e6;
 }
 
+#if defined(KYTY_LIVE_TEST)
+void PrintGaps(State& s, const GapTotals& gaps, double flips) {
+	const auto ms   = [flips](double ns) { return ns / 1e6 / flips; };
+	const auto line = [&](const std::string& what, const GapRow& row) {
+		return fmt::format("[kyty-gpu-idle] {}: {:.1f} per flip, {:.2f} ms per flip: execution late {:.2f}, recording late {:.2f}, starting {:.2f}; {:.1f} draws and dispatches in the next buffer\n",
+		                   what, static_cast<double>(row.count) / flips, ms(row.total), ms(row.execution), ms(row.recording),
+		                   ms(row.total - row.execution - row.recording), static_cast<double>(row.work) / static_cast<double>(std::max<uint64_t>(row.count, 1)));
+	};
+	std::string text = line("all", gaps.all);
+	text += fmt::format("[kyty-gpu-idle] while it was late the execution thread waited for the GPU {:.2f}, for the next operation {:.2f}, for host copies {:.2f} ms per flip\n",
+	                    ms(gaps.waited[0]), ms(gaps.waited[1]), ms(gaps.waited[2]));
+	for (size_t i = 0; i < gaps.lengths.size(); i++) {
+		text += line(i + 1 < gaps.lengths.size() ? fmt::format("shorter than {:.0f} us", GapLengths[i] / 1e3) : std::string("longer"), gaps.lengths[i]);
+	}
+	for (const auto& [site, row]: gaps.sites) text += line("next buffer ended by " + site, row);
+	std::vector<std::pair<uint32_t, GapRow>> markers(gaps.markers.begin(), gaps.markers.end());
+	std::ranges::sort(markers, [](const auto& a, const auto& b) { return a.second.total > b.second.total; });
+	std::string storage;
+	for (size_t i = 0; i < std::min<size_t>(markers.size(), 14); i++) {
+		text += line(fmt::format("next work \"{}\"", MarkerName(s, markers[i].first, storage)), markers[i].second);
+	}
+	std::vector<std::pair<uint32_t, OutsideRow>> outside(gaps.outside.begin(), gaps.outside.end());
+	std::ranges::sort(outside, [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
+	for (size_t i = 0; i < std::min<size_t>(outside.size(), 24); i++) {
+		const auto& row = outside[i].second;
+		text += fmt::format("[kyty-gpu-outside] {:.2f} ms per flip, {:.1f} per flip, mean {:.1f} us:", Ms(s, row.ticks) / flips, static_cast<double>(row.count) / flips,
+		                    Ms(s, row.ticks) * 1e3 / static_cast<double>(row.count));
+		for (uint32_t kind = 0; kind < RecordedKinds::Count; kind++) {
+			if (row.kinds[kind] != 0) text += fmt::format(" {} {:.1f}", RecordedKinds::Names[kind], static_cast<double>(row.kinds[kind]) / static_cast<double>(row.count));
+		}
+		text += "\n";
+	}
+	::Log::WriteToConsoleAndLog(text);
+}
+#endif
+
 void Print(State& s, Totals& t, double seconds) {
 	const uint64_t measured = t.draw_ticks + t.dispatch_ticks + t.outside_ticks;
 	const double   flips    = static_cast<double>(std::max<uint64_t>(t.flips, 1));
@@ -201,6 +304,10 @@ void Print(State& s, Totals& t, double seconds) {
 	    Ms(s, t.outside_ticks) / flips, share(t.outside_ticks), Ms(s, t.gap_ticks) / flips,
 	    static_cast<double>(t.timestamps) / flips, t.dropped, t.unread, t.backwards, t.pools,
 	    static_cast<double>(t.readback_ns) / 1e6));
+
+#if defined(KYTY_LIVE_TEST)
+	PrintGaps(s, t.gaps, flips);
+#endif
 
 	std::vector<std::pair<Key, Row>> shaders(t.shaders.begin(), t.shaders.end());
 	const auto by_time = [](const auto& x, const auto& y) { return x.second.ticks > y.second.ticks; };
@@ -244,7 +351,67 @@ struct Reader {
 	bool                                  in_buffer  = false;
 	bool                                  have_end   = false;
 	std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
+#if defined(KYTY_LIVE_TEST)
+	double offset = std::numeric_limits<double>::max(); // GPU clock minus CPU clock
+#endif
 };
+
+#if defined(KYTY_LIVE_TEST)
+void AddOutside(Totals& t, const Record& record, uint64_t delta) {
+	std::array<uint8_t, 16> kinds {};
+	std::memcpy(kinds.data(), &record.a, 8);
+	std::memcpy(kinds.data() + 8, &record.b, 8);
+	uint32_t mask = record.kind == Kind::End ? 1u << 31u : 0u;
+	for (uint32_t kind = 0; kind < RecordedKinds::Count; kind++) mask |= kinds[kind] != 0 ? 1u << kind : 0u;
+	auto& row = t.gaps.outside[mask];
+	row.count++;
+	row.ticks += delta;
+	for (uint32_t kind = 0; kind < RecordedKinds::Count; kind++) row.kinds[kind] += kinds[kind];
+}
+
+// The clocks are compared with the command buffer that started soonest after the driver got it.
+void FindOffset(State& s, Reader& r, const Pool& pool) {
+	double offset = std::numeric_limits<double>::max();
+	for (size_t i = 0; i < pool.records.size(); i++) {
+		const auto& record = pool.records[i];
+		if (record.kind != Kind::Start) continue;
+		const auto& note = GetSubmitLog().notes[record.b % SubmitNotes];
+		if (note.tick != record.b || note.queued == 0) continue;
+		offset = std::min(offset, static_cast<double>(r.stamps[i] & s.valid_mask) * s.ns_per_tick - static_cast<double>(note.queued));
+	}
+	r.offset = std::min(offset, r.offset == std::numeric_limits<double>::max() ? r.offset : r.offset + 3e4);
+}
+
+void AddGap(State& s, Reader& r, const Pool& pool, size_t at, uint64_t stamp) {
+	auto&       log   = GetSubmitLog();
+	const auto  tick  = pool.records[at].b;
+	const auto& note  = log.notes[tick % SubmitNotes];
+	const auto& other = log.notes[(tick - 1) % SubmitNotes];
+	if (note.tick != tick || other.tick + 1 != tick || r.offset == std::numeric_limits<double>::max()) return;
+	const auto begin     = static_cast<double>(r.last) * s.ns_per_tick - r.offset;
+	const auto end       = static_cast<double>(stamp) * s.ns_per_tick - r.offset;
+	const auto enqueued  = std::clamp(static_cast<double>(note.enqueued), begin, end);
+	const auto queued    = std::clamp(static_cast<double>(note.queued), enqueued, end);
+	const auto execution = enqueued - begin;
+	uint64_t   work      = 0;
+	for (size_t i = at + 1; i < pool.records.size() && pool.records[i].kind != Kind::End; i++) {
+		work += pool.records[i].kind == Kind::Draw || pool.records[i].kind == Kind::Dispatch ? 1u : 0u;
+	}
+	auto&      gaps = r.totals.gaps;
+	const auto add  = [&](GapRow& row) { row.Add(end - begin, execution, queued - enqueued, work); };
+	add(gaps.all);
+	add(gaps.sites[note.site]);
+	add(gaps.markers[at + 1 < pool.records.size() && pool.records[at + 1].kind == Kind::Before ? pool.records[at + 1].marker : 0u]);
+	for (size_t i = 0; i < GapLengths.size(); i++) {
+		if (end - begin < GapLengths[i]) {
+			add(gaps.lengths[i]);
+			break;
+		}
+	}
+	const auto span = std::max(static_cast<double>(note.enqueued - other.enqueued), 1.0);
+	for (size_t i = 0; i < IdleCount; i++) gaps.waited[i] += execution * std::clamp(static_cast<double>(note.waited[i] - other.waited[i]) / span, 0.0, 1.0);
+}
+#endif
 
 void Process(State& s, Reader& r, const Pool& pool) {
 	auto& t = r.totals;
@@ -266,12 +433,18 @@ void Process(State& s, Reader& r, const Pool& pool) {
 		return;
 	}
 	t.timestamps += count;
+#if defined(KYTY_LIVE_TEST)
+	FindOffset(s, r, pool);
+#endif
 	for (uint32_t i = 0; i < count; i++) {
 		const auto& record = pool.records[i];
 		const auto  stamp  = r.stamps[i] & s.valid_mask;
 		if (record.kind == Kind::Start) {
 			if (r.have_end && record.a == 0 && stamp >= r.last) {
 				t.gap_ticks += stamp - r.last;
+#if defined(KYTY_LIVE_TEST)
+				AddGap(s, r, pool, i, stamp);
+#endif
 			}
 			t.buffers++;
 			r.in_buffer = true;
@@ -291,6 +464,9 @@ void Process(State& s, Reader& r, const Pool& pool) {
 		r.last = stamp;
 		switch (record.kind) {
 			case Kind::Before: {
+#if defined(KYTY_LIVE_TEST)
+				AddOutside(t, record, delta);
+#endif
 				t.outside_ticks += delta;
 				t.markers[record.marker].ticks += delta;
 				break;
@@ -313,6 +489,9 @@ void Process(State& s, Reader& r, const Pool& pool) {
 				break;
 			}
 			case Kind::End: {
+#if defined(KYTY_LIVE_TEST)
+				AddOutside(t, record, delta);
+#endif
 				t.outside_ticks += delta;
 				r.in_buffer = false;
 				r.have_end  = true;
@@ -408,12 +587,22 @@ void Mark(State& s, CommandBuffer& buffer, Kind kind, uint64_t a, uint64_t b) {
 		s.lost = true;
 		return;
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (kind == Kind::Before || kind == Kind::End) {
+		a = b = 0;
+		std::memcpy(&a, RecordedKinds::counts.data(), 8);
+		std::memcpy(&b, RecordedKinds::counts.data() + 8, RecordedKinds::Count - 8);
+	}
+#endif
 	const auto query  = static_cast<uint32_t>(pool->records.size());
 	const auto handle = pool->pool;
 	buffer.Handle().Custom([handle, query](vk::CommandBuffer command) {
 		command.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, handle, query);
 	});
 	pool->records.push_back({a, b, s.marker, kind});
+#if defined(KYTY_LIVE_TEST)
+	RecordedKinds::counts.fill(0);
+#endif
 }
 
 void Close(State& s) {
@@ -472,7 +661,7 @@ void BeginBuffer(CommandScheduler& scheduler, CommandBuffer& buffer) {
 		buffer.Handle().Custom(
 		    [handle](vk::CommandBuffer command) { command.resetQueryPool(handle, 0, PoolQueries); });
 	}
-	Mark(s, buffer, Kind::Start, std::exchange(s.lost, false) ? 1u : 0u, 0);
+	Mark(s, buffer, Kind::Start, std::exchange(s.lost, false) ? 1u : 0u, scheduler.CurrentTick());
 }
 
 void EndBuffer(CommandScheduler& scheduler, CommandBuffer& buffer) {
@@ -512,6 +701,26 @@ void AfterDispatch(CommandBuffer& buffer, uint64_t compute_hash) {
 }
 
 #if defined(KYTY_LIVE_TEST)
+IdleScope::IdleScope(Idle what): m_start(Enabled() && GuestGpu::IsGpuThread() ? Clock() : 0), m_what(what) {}
+
+IdleScope::~IdleScope() {
+	if (m_start != 0) GetSubmitLog().waited[static_cast<size_t>(m_what)] += Clock() - m_start;
+}
+
+void NoteEnqueued(CommandScheduler& scheduler, uint64_t tick) {
+	if (&scheduler.Context().GetCommandScheduler() != &scheduler) {
+		return;
+	}
+	auto& log  = GetSubmitLog();
+	auto& note = log.notes[tick % SubmitNotes];
+	note       = {.tick = tick, .enqueued = Clock(), .queued = 0, .waited = log.waited, .site = std::exchange(t_flush_site, "-")};
+}
+
+void NoteQueued(uint64_t tick) {
+	auto& note = GetSubmitLog().notes[tick % SubmitNotes];
+	if (note.tick == tick) note.queued = Clock();
+}
+
 void NoteDraw(uint64_t vertex_hash, uint64_t pixel_hash, const DrawTarget& target) {
 	auto& log = GetFrameLog();
 	if (!log.on) {
@@ -590,8 +799,50 @@ void SetMarker(uint32_t marker) {
 	GetState().marker = marker;
 }
 
+std::string CurrentMarkerText() {
+	auto&       s = GetState();
+	std::string storage;
+	return std::string(MarkerName(s, s.marker, storage));
+}
+
 uint32_t CurrentMarker() {
 	return GetState().marker;
+}
+
+void ReportUnfinished(uint64_t tick) {
+	auto& s = GetState();
+	if (!s.usable) {
+		return;
+	}
+	for (auto& pool: s.pools) {
+		const size_t count = std::min<size_t>(pool.records.size(), PoolQueries);
+		for (size_t start = 0; start < count; start++) {
+			if (pool.records[start].kind != Kind::Start || pool.records[start].b != tick) {
+				continue;
+			}
+			size_t at = start;
+			for (; at < count; at++) {
+				std::array<uint64_t, 2> value {};
+				(void)s.device.getQueryPoolResults(pool.pool, static_cast<uint32_t>(at), 1, sizeof(value), value.data(), sizeof(value),
+				                                   vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+				if (value[1] == 0 || (at > start && pool.records[at].kind == Kind::Start)) {
+					break;
+				}
+			}
+			std::string text = fmt::format("[kyty-gpu-time] unfinished tick {}: {} timestamps written, the next records are\n", tick, at - start);
+			std::string storage;
+			for (size_t i = at > start + 6 ? at - 6 : start; i < std::min(at + 12, count); i++) {
+				const auto& record = pool.records[i];
+				const char* kinds[] = {"start", "before", "draw", "dispatch", "end"};
+				text += fmt::format("[kyty-gpu-time]   {} {} 0x{:016x} 0x{:016x} \"{}\"\n", i < at ? "done" : "open", kinds[static_cast<size_t>(record.kind)],
+				                    record.a, record.b, MarkerName(s, record.marker, storage));
+			}
+			::Log::WriteToConsoleAndLog(text);
+			std::fputs(text.c_str(), stderr);
+			return;
+		}
+	}
+	std::fprintf(stderr, "[kyty-gpu-time] unfinished tick %llu: no records\n", static_cast<unsigned long long>(tick));
 }
 
 }

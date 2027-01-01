@@ -8,6 +8,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/scout.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 
 #include <algorithm>
 #include <array>
@@ -60,8 +61,14 @@ public:
 	uint64_t               EmitOperation(GpuOperation&& operation);
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
-	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
-	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
+	void                   WaitForExecution(uint64_t sequence) {
+		KYTY_LIVE_WAIT(IsCommandProcessorThread() ? "cp execution" : "other", 0, 0);
+		m_executed.WaitFor(sequence);
+	}
+	void WaitForExecution() {
+		KYTY_LIVE_WAIT(IsCommandProcessorThread() ? "cp execution" : "other", 0, 0);
+		m_executed.WaitFor(m_emitted);
+	}
 #if defined(ANYPS5_KYTY)
 	void NoteBlockedWait(uint64_t address, uint64_t size, uint64_t reference, uint64_t mask,
 	                     uint32_t function);

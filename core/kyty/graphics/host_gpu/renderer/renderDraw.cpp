@@ -683,6 +683,7 @@ bool RenderExecutor::RevalidateAhead(ResolvedDraw& resolved, bool dispatch) {
 
 const ShaderModule* RenderExecutor::ResolveComputeHere(const HW::ComputeShaderInfo& regs,
                                                        ShaderComputeInputInfo&      input_info) {
+	KYTY_LIVE_SITE("resolve");
 	const auto begin  = Common::SteadyNs();
 	const auto* module = m_context.GetPipelineCache().GetComputeProgram(regs, input_info);
 	Bump(g_execute_resolve.here_ns[1], Common::SteadyNs() - begin);
@@ -970,6 +971,12 @@ static void ResetDrawRenderState(DrawRenderState& state, bool tessellation_stage
 DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool& shaders_resolved,
                                                         const ShaderIndirectOffsets& indirect_offsets,
                                                         bool indirect_draw) {
+#if defined(KYTY_LIVE_TEST)
+	{
+		const auto& live = m_context.GetCommandScheduler().Current().GetShaders();
+		LiveTest::NoteReader('d', live.GetPs().ps_regs.data_addr);
+	}
+#endif
 	auto* resolved   = std::exchange(m_resolved_draw, nullptr);
 	shaders_resolved = false;
 	if (resolved == nullptr) {
@@ -2267,6 +2274,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			EXIT_IF(count_buffer.first == nullptr || (count_buffer.second & 3u) != 0);
 		}
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (GpuTime::Enabled() && m_draw_targets->color_count != 0 && m_draw_targets->colors[0].image_id) {
+		LiveTest::SaveStage(m_context, buffer, m_context.GetTextureCache().GetImage(m_draw_targets->colors[0].image_id));
+		if (state.ps_active) {
+			LiveTest::SaveBeforeDraw(m_context, buffer, m_context.GetTextureCache().GetImage(m_draw_targets->colors[0].image_id),
+			                         state.ps_input_info.stage.module->info.shader_hash);
+		}
+	}
+#endif
 	vk::ImageAspectFlags feedback_aspects;
 	RenderState rendering_state;
 	const bool targets_from_template = template_held && state_template != nullptr &&
@@ -2305,9 +2321,36 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		PrepareDrawRayTracing(m_context, buffer, bindings.pixel);
 	}
 #if defined(KYTY_LIVE_TEST)
+	if (m_draw_targets->depth.image_id) {
+		const auto& live_depth = m_draw_targets->depth;
+		const auto  live_data  = m_context.GetTextureCache().GetImage(live_depth.image_id).info.data;
+		if (LiveTest::Watches(live_data.address, live_data.size)) {
+			LiveTest::Note(fmt::format("watch draw {:x} vs {:016x} indices {} instances {} write {} clear {} {} load {} func {} marker {}", live_data.address,
+			                           state.vertex_info[0].stage.module->info.shader_hash, draw.index_count, draw.instance_count,
+			                           live_depth.depth_write_enable, live_depth.depth_clear_enable, live_depth.depth_clear_value,
+			                           vk::to_string(live_depth.load_clear_aspects), static_cast<uint32_t>(buffer.GetRegisters().GetDepthControl().zfunc),
+			                           GpuTime::CurrentMarkerText()));
+		}
+	}
+	if (GpuTime::Enabled()) {
+		LiveTest::DrawUnder(m_context, buffer, std::span<const PreparedBindings>(bindings.vertex.data(), vertex_stages.size()),
+		                    m_draw_targets->depth.image_id ? m_context.GetTextureCache().GetImage(m_draw_targets->depth.image_id).info.data.address : 0,
+		                    fmt::format("draw indices {} index address {:x} instances {} first {} offset {} depth {:x} args {:x} count {}\n", draw.index_count,
+		                                index_source.address, draw.instance_count, emit.first_instance, emit.vertex_offset,
+		                                m_draw_targets->depth.image_id ? m_context.GetTextureCache().GetImage(m_draw_targets->depth.image_id).info.data.address : 0,
+		                                emit.indirect.address, emit.indirect.count));
+	}
 	const uint64_t live_pixel = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0;
 	if (GpuTime::Enabled() && state.ps_active) {
 		LiveTest::BeforeShader(m_context, buffer, live_pixel, true, bindings.pixel);
+		LiveTest::DrawSource live_args;
+		if (args_buffer.first != nullptr) live_args = {args_buffer.first->Handle(), args_buffer.second, 20};
+		LiveTest::BeforeDraw(m_context, buffer, live_pixel, bindings.vertex[0], live_args, {},
+		                     fmt::format("draw indices {} at {:x} element {} instances {} indexed {} mesh {} task {} args {:x} count {} stride {} offset {}\n",
+		                                 draw.index_count, index_source.address, index_source.guest_element_size, draw.instance_count, draw.indexed,
+		                                 mesh_active, mesh_task, emit.indirect.address, emit.indirect.count, emit.indirect.stride, emit.vertex_offset));
+		LiveTest::BeforeDrawStage(m_context, buffer, live_pixel, bindings.vertex[1], 1);
+		LiveTest::BeforeDrawStage(m_context, buffer, live_pixel, bindings.vertex[2], 2);
 	}
 #endif
 	auto vk_buffer = buffer.Handle();
@@ -2467,6 +2510,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		m_shader_write_queue    = m_guest_queue;
 		m_shader_write_deferred = true;
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (GpuTime::Enabled() && m_draw_targets->color_count != 0 && m_draw_targets->colors[0].image_id) {
+		LiveTest::SaveAfterDraw(m_context, buffer, m_context.GetTextureCache().GetImage(m_draw_targets->colors[0].image_id), live_pixel, bindings.pixel);
+	}
+#endif
 	if (query_bias) {
 		dynamic_state.SetDepthBiasEnabled(false);
 	}

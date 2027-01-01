@@ -1,5 +1,9 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/gpuTime.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
+
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -51,6 +55,9 @@ void MasterSemaphore::ReportStall(uint64_t tick) {
 		std::fprintf(stderr, " 0x%016" PRIx64, shaders[i]);
 	}
 	std::fprintf(stderr, count == 0 ? " none recorded\n" : "\n");
+	if (GpuTime::Enabled()) {
+		GpuTime::ReportUnfinished(reached + 1);
+	}
 }
 #endif
 
@@ -91,6 +98,8 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		return;
 	}
 
+	KYTY_IDLE_SCOPE(Gpu);
+	KYTY_LIVE_WAIT(GuestGpu::IsCommandProcessorThread() ? "cp semaphore" : GuestGpu::IsGpuThread() ? "semaphore" : "other", 0, 0);
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;
 	wait_info.pSemaphores    = &m_semaphore;

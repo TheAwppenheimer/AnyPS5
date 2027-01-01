@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RAYTRACING_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RAYTRACING_H_
 
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/threads.h"
@@ -52,6 +53,9 @@ public:
 	[[nodiscard]] vk::DeviceAddress Prepare(uint64_t tlas, uint64_t frame);
 
 	void RunGarbageCollector();
+#if defined(KYTY_LIVE_TEST)
+	void ListMemory(std::vector<LiveTest::MemoryUser>& users);
+#endif
 
 	[[nodiscard]] bool Enabled() const noexcept { return m_enabled; }
 	[[nodiscard]] static bool NativeTraversals() noexcept;
@@ -197,6 +201,11 @@ private:
 		Allocation Allocate(uint64_t size, uint64_t alignment);
 		void       Free(const Allocation& allocation);
 		[[nodiscard]] uint64_t Used() const noexcept { return m_used; }
+#if defined(KYTY_LIVE_TEST)
+		void ListMemory(std::vector<LiveTest::MemoryUser>& users) const {
+			for (const auto& chunk: m_chunks) users.push_back({chunk->buffer->Allocation(), "rt arena", 0, chunk->buffer->Size() - chunk->free_bytes, 0});
+		}
+#endif
 		[[nodiscard]] uint64_t Reserved() const noexcept { return m_reserved; }
 		bool BeginDrain();
 		void EndDrain() noexcept { m_draining = nullptr; }

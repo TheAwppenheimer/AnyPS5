@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/gpuTime.h"
 #include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/cache/steadyReads.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -27,6 +28,8 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <fmt/format.h>
+#include <string>
 #include <cinttypes>
 #include <cstring>
 #include <memory>
@@ -630,6 +633,7 @@ void BufferCache::CountWriteFault(WriteFaultOwner owner, bool image) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault) {
+	KYTY_LIVE_WAIT(GuestGpu::IsGpuThread() ? (is_write ? "write" : guest_fault ? "fault" : "read") : GuestGpu::IsCommandProcessorThread() ? "cp read" : "other", vaddr, size);
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
@@ -912,6 +916,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			return;
 		}
 		if (queue_read.slot == nullptr && tick >= m_scheduler.CurrentTick()) {
+			KYTY_FLUSH_SITE("readback");
 			m_scheduler.Flush();
 		}
 	});
@@ -2517,6 +2522,7 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 	if (!held || wait >= m_scheduler.CurrentTick()) {
 		return false;
 	}
+	KYTY_LIVE_WAIT("mirror", vaddr, size);
 	m_scheduler.GetMasterSemaphore().Wait(wait);
 	m_mirror_flush_use = m_mirror_uses;
 	m_scheduler.WaitPriorityOperations(needed);
@@ -3484,6 +3490,9 @@ void BufferCache::RunGarbageCollector() {
 		}
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
+#if defined(KYTY_LIVE_TEST)
+	(void)LiveTest::CollectLimits(m_trigger_gc_memory, m_critical_gc_memory);
+#endif
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
@@ -3536,6 +3545,41 @@ void BufferCache::RunGarbageCollector() {
 		m_slot_buffers.erase(id);
 	}
 }
+
+#if defined(KYTY_LIVE_TEST)
+void BufferCache::ListMemory(std::vector<LiveTest::MemoryUser>& users) {
+	for (const auto& [address, id]: m_buffers) {
+		const auto& buffer = m_slot_buffers[id];
+		if (buffer.Allocation() == nullptr) continue;
+		users.push_back({buffer.Allocation(), "buffer", address, buffer.Size(), m_gc_tick - m_lru_cache.TickOf(buffer.lru_id)});
+	}
+	const auto add = [&](const Buffer& buffer, const char* name) {
+		if (buffer.Allocation() != nullptr) users.push_back({buffer.Allocation(), name, 0, buffer.Size(), 0});
+	};
+	add(m_gds_buffer, "gds");
+	add(m_bda_pagetable_buffer, "bda table");
+	add(m_staging_buffer, "staging");
+	add(m_stream_buffer, "stream");
+	add(m_download_buffer, "download");
+	add(m_device_buffer, "device");
+	if (m_mirror) add(*m_mirror, "mirror");
+	if (m_table_upload) add(*m_table_upload, "table upload");
+}
+
+std::string BufferCache::MemoryReport() {
+	std::array<uint64_t, 4> bytes {};
+	uint64_t                pinned = 0;
+	for (const auto& [address, id]: m_buffers) {
+		(void)address;
+		const auto& buffer = m_slot_buffers[id];
+		const auto  age    = m_gc_tick - m_lru_cache.TickOf(buffer.lru_id);
+		bytes[age <= 2 ? 0 : age <= 80 ? 1 : age <= 600 ? 2 : 3] += buffer.Size();
+		pinned += buffer.device_address_pinned ? buffer.Size() : 0;
+	}
+	return fmt::format("buffers {} MiB used <=2 {} <=80 {} <=600 {} older {} pinned {}", m_buffers.size(), bytes[0] >> 20u,
+	                   bytes[1] >> 20u, bytes[2] >> 20u, bytes[3] >> 20u, pinned >> 20u);
+}
+#endif
 
 void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();

@@ -2,6 +2,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/gpuTime.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
@@ -54,6 +55,11 @@ void Kept(uint32_t reason, const std::string& text) {
 }
 
 bool RenderExecutor::SkipsGameUpscaler(uint64_t shader_hash) const {
+#if defined(KYTY_LIVE_TEST)
+	if (LiveTest::GameUpscalerKept() || LiveTest::GameUpscalerBoth()) {
+		return false;
+	}
+#endif
 	return shader_hash == Accumulate && m_game_replaced && m_game_inputs_known;
 }
 
@@ -74,6 +80,12 @@ void RenderExecutor::ReplaceGameUpscaler(CommandBuffer& buffer, const ShaderComp
 		Kept(0, fmt::format("inputs missing, {} images, {} buffers", resources.images.size(), resources.buffers.size()));
 		return;
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (LiveTest::GameUpscalerKept()) {
+		m_game_last_upscaled = 0;
+		return;
+	}
+#endif
 	ShaderBufferResource descriptor {};
 	std::copy_n(resources.buffers[0].dwords.begin(), 4, descriptor.fields);
 	Constants constants {};

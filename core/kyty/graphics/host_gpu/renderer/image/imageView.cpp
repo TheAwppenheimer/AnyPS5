@@ -290,6 +290,15 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		normalized.aspect = vk::ImageAspectFlagBits::eStencil;
 	}
 	normalized.usage = is_storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags {};
+	if (held_levels > normalized.base_level) {
+		if (normalized.base_level + normalized.level_count <= held_levels) {
+			normalized.base_level  = held_levels;
+			normalized.level_count = 1;
+			normalized.min_lod     = 0;
+		} else {
+			normalized.min_lod = std::max(normalized.min_lod, (held_levels - normalized.base_level) * 256u);
+		}
+	}
 	for (const auto& cached: views) {
 		if (cached.info == normalized) {
 			return cached.view;

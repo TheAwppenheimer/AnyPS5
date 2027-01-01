@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -366,6 +367,9 @@ bool RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 					linear.Record(vk_command);
 				}
 			});
+#if defined(KYTY_LIVE_TEST)
+			if (!linear_fallback) LiveTest::SavePicture(m_context, buffer, destination, request.context);
+#endif
 			ResetBindings();
 			return true;
 		}

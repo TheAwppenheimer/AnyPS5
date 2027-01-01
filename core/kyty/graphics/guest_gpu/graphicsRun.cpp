@@ -484,6 +484,7 @@ void GuestGpu::ExecutionThread() {
 		if (!operation) {
 			m_executed.Notify();
 			unnotified = 0;
+			KYTY_IDLE_SCOPE(Operation);
 			operation  = operations.Pop();
 			if (!operation) {
 				if (operations.IsStopped()) {
@@ -872,6 +873,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		executor.InvalidateRenderTargetMemo();
 		if (auto* copies = GetScheduler().HostCopies();
 		    copies != nullptr && operation.waits_for_copies == true) {
+			KYTY_IDLE_SCOPE(HostCopies);
 			copies->Drain(operation.copy_wait);
 		}
 	}
@@ -887,6 +889,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		~CommitWriteTicks() {
 			auto& scheduler = renderer.GetCommandScheduler();
 			if (renderer.GetBufferCache().CommitWriteTicks()) {
+				KYTY_FLUSH_SITE("writes of the operation");
 				scheduler.Flush();
 			} else if (submit_when_idle) {
 				const auto submitted = scheduler.SubmittedTick();
@@ -905,6 +908,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 					}
 				}
 				if (idle) {
+					KYTY_FLUSH_SITE("GPU idle");
 					scheduler.Flush();
 				}
 			}
@@ -974,7 +978,10 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
-	EmitCallback([this] { GetScheduler().Flush(); }, {}, CopyWait::None);
+	EmitCallback([this] {
+		KYTY_FLUSH_SITE("flush of the queue");
+		GetScheduler().Flush();
+	}, {}, CopyWait::None);
 }
 
 void CommandProcessor::NoteRecordedWork() {
@@ -990,6 +997,7 @@ void CommandProcessor::BufferFlushIfBatchReady() {
 	EmitCallback([this] {
 		constexpr uint32_t MinBatchWork = 64;
 		if (GetScheduler().CurrentTick() == m_batch_tick && m_batch_work >= MinBatchWork) {
+			KYTY_FLUSH_SITE("batch ready");
 			GetScheduler().Flush();
 		}
 	}, {}, CopyWait::None);
@@ -1185,6 +1193,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 #endif
 			    },
 			    dst_address, num_bytes);
+			KYTY_FLUSH_SITE("clock label");
 			GetScheduler().Flush();
 			return;
 		}
@@ -1721,6 +1730,9 @@ void CommandProcessor::PrepareCommandFetch(std::span<const uint32_t> commands) {
 		return;
 	}
 	m_pipeline->WaitForExecution(std::exchange(m_fetch_sync_sequence, 0));
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::NoteReader('p', 0xfffu);
+#endif
 	const auto address = reinterpret_cast<uint64_t>(commands.data());
 	const auto size    = commands.size_bytes();
 	auto&      buffers = m_renderer.GetBufferCache();
@@ -1776,6 +1788,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     cursor.offset_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
 		}
 
+#if defined(KYTY_LIVE_TEST)
+		LiveTest::NoteReader('p', opcode);
+#endif
 		const auto* const view = StageIndirectRegisters(opcode, packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw));
 
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
@@ -2797,6 +2812,7 @@ void CommandProcessor::ExecuteDrawAuto(const GpuOperation& operation, DrawAutoAr
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 	EmitCallback([this, label] {
+		KYTY_FLUSH_SITE("wait for flip");
 		GetScheduler().Flush();
 		m_renderer.GetVideoOut().WaitFlipDone(label);
 	});
@@ -3224,6 +3240,7 @@ void CommandProcessor::WriteBackImages() {
 	}
 	EmitCallback([this] {
 		if (m_renderer.GetTextureCache().WriteBackImages()) {
+			KYTY_FLUSH_SITE("image write-back");
 			GetScheduler().Flush();
 		}
 	});
@@ -3361,11 +3378,16 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		    true);
 #endif
 #if defined(KYTY_LIVE_TEST)
+		if (LiveTest::TakeResidency()) LiveTest::Residency(m_renderer);
+		LiveTest::DumpMemory(m_renderer);
 		if (LiveTest::FinishAtFlip()) {
 			GetScheduler().Finish();
 		} else
 #endif
-		GetScheduler().Flush();
+		{
+			KYTY_FLUSH_SITE("flip");
+			GetScheduler().Flush();
+		}
 #if defined(ANYPS5_KYTY)
 		NoteAbFlip();
 #endif
@@ -3398,11 +3420,16 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 		    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); }, true);
 #endif
 #if defined(KYTY_LIVE_TEST)
+		if (LiveTest::TakeResidency()) LiveTest::Residency(m_renderer);
+		LiveTest::DumpMemory(m_renderer);
 		if (LiveTest::FinishAtFlip()) {
 			GetScheduler().Finish();
 		} else
 #endif
-		GetScheduler().Flush();
+		{
+			KYTY_FLUSH_SITE("flip");
+			GetScheduler().Flush();
+		}
 #if defined(ANYPS5_KYTY)
 		NoteAbFlip();
 #endif

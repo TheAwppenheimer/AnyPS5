@@ -16,6 +16,9 @@
 #include "graphics/host_gpu/renderer/gpuTime.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/liveTest.h"
+#if defined(KYTY_LIVE_TEST)
+#include <fmt/format.h>
+#endif
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -119,6 +122,28 @@ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBi
 	}
 	return prepared;
 }
+
+#if defined(KYTY_LIVE_TEST)
+static void NoteWatchedFill(const char* path, const ShaderComputeInputInfo& input, TextureCache& cache, uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
+	const auto& program   = input.stage.module->info;
+	const auto& resources = *input.stage.resources;
+	for (uint32_t i = 0; i < program.info.buffers.size() && i < resources.buffers.size(); i++) {
+		const auto d = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		if (!program.info.buffers[i].written || !LiveTest::Watches(d.Base48(), d.GetSize())) continue;
+		std::string all;
+		for (uint32_t k = 0; k < program.info.buffers.size(); k++) {
+			const auto e = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[k]);
+			all += fmt::format(" [{} {:x}+{:x} stride {} format {} r{} w{} meta {} covers {}]", k, e.Base48(), e.GetSize(), e.Stride(), static_cast<uint32_t>(e.Format()),
+			                   program.info.buffers[k].read, program.info.buffers[k].written, cache.IsMeta(e.Base48()), cache.CoversMeta(e.Base48(), e.GetSize()));
+		}
+		const auto& fill = resources.uniform_fill;
+		LiveTest::Note(fmt::format("watch dispatch {} cs {:016x} {}x{}x{} mode {:x} threads {}x{}x{} spec {} xor {} fill kind {} value {:x} words {} bounded {}{}", path, program.shader_hash, x, y, z, mode,
+		                           input.threads_num[0], input.threads_num[1], input.threads_num[2], resources.specialization_reads.size(), program.info.has_bitwise_xor,
+		                           static_cast<uint32_t>(fill.kind), fill.value, fill.words, fill.bounded_elements, all));
+		return;
+	}
+}
+#endif
 
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
                                                 const CommandBuffer&          buffer) {
@@ -532,9 +557,15 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	m_context.GetImageHeap().BeginDraw();
 	const ShaderComputeInputInfo pristine = input_info;
 	const ShaderModule* compute_module = nullptr;
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::NoteReader('c', cs_regs.cs_regs.data_addr);
+#endif
 	if (!TakeResolvedDispatch(input_info, compute_module)) {
 		compute_module = ResolveComputeHere(cs_regs, input_info);
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (compute_module != nullptr) LiveTest::NoteReaderHash(compute_module->info.shader_hash);
+#endif
 	const bool fell_back = compute_module != nullptr && RtCheck().FallsBack(compute_module->info.shader_hash);
 	if (fell_back) {
 		input_info     = pristine;
@@ -553,6 +584,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto& resources = *input_info.stage.resources;
 	m_replicated[2] = 0;
 	m_refused_fill  = {};
+#if defined(KYTY_LIVE_TEST)
+	NoteWatchedFill("direct", input_info, m_context.GetTextureCache(), thread_group_x, thread_group_y, thread_group_z, mode);
+#endif
 	if (resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
@@ -578,6 +612,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		return;
 	}
 
+#if defined(KYTY_LIVE_TEST)
+	if (compute_module->info.shader_hash == 0xd3ade27be29ef68eull) {
+		static std::atomic<uint32_t> shown {0};
+		if (shown.fetch_add(1) % 97 < 12) {
+			std::string words;
+			for (uint32_t i = 0; i < 16; i++) words += fmt::format(" {:x}", cs_regs.cs_user_sgpr.value[i]);
+			LiveTest::Note("masked fill" + words);
+		}
+	}
+#endif
 	NoteMaskedMetaClear(input_info, std::span<const uint32_t>(cs_regs.cs_user_sgpr.value), m_context.GetTextureCache(), thread_group_x, thread_group_y,
 	                    thread_group_z, mode);
 	if (use_thread_dimensions) {
@@ -735,9 +779,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 		                                   std::max(input_info.threads_num[1], 1u) *
 		                                   std::max(input_info.threads_num[2], 1u);
+#if defined(KYTY_LIVE_TEST)
+		const bool ordered  = (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0;
+		const bool parallel = (ordered || program.info.uses_gds) &&
+		                      LiveTest::Parallel(program.shader_hash, thread_group_x * thread_group_y * thread_group_z, mode,
+		                                         ordered && program.info.uses_gds && group_threads <= input_info.wave_size &&
+		                                             !input_info.lds_storage);
+#else
+		constexpr bool parallel = false;
+#endif
 		if (skipped || (Dlss::InPlaceOfGame() && SkipsGameUpscaler(program.shader_hash))) {
 		} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
-		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+		    group_threads <= input_info.wave_size && !input_info.lds_storage && !parallel) {
 			for (uint32_t z = 0; z < thread_group_z; ++z) {
 				for (uint32_t y = 0; y < thread_group_y; ++y) {
 					for (uint32_t x = 0; x < thread_group_x; ++x) {
@@ -818,6 +871,21 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			return;
 		}
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (LiveTest::ForcePairs(compute_module->info.shader_hash)) {
+		ShaderComputeInputInfo pairs  = pristine;
+		bool                   queued = false;
+		const auto* pairs_module = m_context.GetPipelineCache().GetLanePairsComputeProgramQueued(cs_regs, pairs, queued);
+		if (pairs_module != nullptr) {
+			thread_dimensions(pairs);
+			if (m_context.GetPipelineCache().TryGetComputePipeline(pairs) != nullptr) {
+				LiveTest::NoteTarget(fmt::format("pairs {:016x} {} words", pairs_module->info.shader_hash, pairs_module->spirv_words));
+				record(pairs, 0);
+				return;
+			}
+		}
+	}
+#endif
 	record(input_info, 0);
 }
 
@@ -890,6 +958,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	ShaderComputeInputInfo input_info {};
 	m_context.GetImageHeap().BeginDraw();
 	const ShaderModule*    compute_module = nullptr;
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::NoteReader('t', cs_regs.cs_regs.data_addr);
+#endif
 	if (!TakeResolvedDispatch(input_info, compute_module)) {
 		input_info.async_compute              = async_compute;
 		input_info.dispatch_thread_dimensions = true;
@@ -901,6 +972,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	}
 	const auto& program = input_info.stage.module->info;
 	EXIT_IF(program.bindings.UsesPushData());
+#if defined(KYTY_LIVE_TEST)
+	NoteWatchedFill("indirect threads", input_info, m_context.GetTextureCache(), 0, 0, 0, 0);
+#endif
 	if (input_info.stage.resources->specialization_reads.empty()) {
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
 	}
@@ -1073,10 +1147,16 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	pristine.async_compute         = async_compute;
 	pristine.indirect_args_address = args_addr;
 	const ShaderModule* compute_module = nullptr;
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::NoteReader('i', cs_regs.cs_regs.data_addr);
+#endif
 	if (!TakeResolvedDispatch(input_info, compute_module)) {
 		input_info     = pristine;
 		compute_module = ResolveComputeHere(cs_regs, input_info);
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (compute_module != nullptr) LiveTest::NoteReaderHash(compute_module->info.shader_hash);
+#endif
 	const bool fell_back = compute_module != nullptr && RtCheck().FallsBack(compute_module->info.shader_hash);
 	if (fell_back) {
 		input_info     = pristine;
@@ -1203,6 +1283,21 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			return;
 		}
 	}
+#if defined(KYTY_LIVE_TEST)
+	if (LiveTest::ForcePairs(compute_module->info.shader_hash)) {
+		ShaderComputeInputInfo pairs  = pristine;
+		bool                   queued = false;
+		const auto* pairs_module = m_context.GetPipelineCache().GetLanePairsComputeProgramQueued(cs_regs, pairs, queued);
+		if (pairs_module != nullptr) {
+			
+			if (m_context.GetPipelineCache().TryGetComputePipeline(pairs) != nullptr) {
+				LiveTest::NoteTarget(fmt::format("pairs {:016x} {} words", pairs_module->info.shader_hash, pairs_module->spirv_words));
+				record(pairs, 0);
+				return;
+			}
+		}
+	}
+#endif
 	record(input_info, 0);
 }
 

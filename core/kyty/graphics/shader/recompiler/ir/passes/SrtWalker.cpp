@@ -3,6 +3,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 
 #include <xbyak/xbyak.h>
 
@@ -293,6 +294,26 @@ uint64_t KYTY_SYSV_ABI ProbeFlatGuestLoad(uint64_t address, WalkerCachedPage* ca
 }
 #endif
 
+#if defined(KYTY_LIVE_TEST)
+// The site stays set after the probe, for the fault of the load itself.
+uint64_t KYTY_SYSV_ABI ProbeFlatLive(uint64_t address, WalkerCachedPage* cache) {
+	(void)LiveTest::EnterSite("walk flat");
+	return ProbeFlatGuestLoad(address, cache);
+}
+uint64_t KYTY_SYSV_ABI ProbeZeroLive(uint64_t address, WalkerCachedPage* cache) {
+	(void)LiveTest::EnterSite("walk zero test");
+	return ProbeGuestLoad(address, cache);
+}
+uint64_t KYTY_SYSV_ABI ProbePointerLive(uint64_t address, WalkerCachedPage* cache) {
+	(void)LiveTest::EnterSite("walk pointer");
+	return ProbeGuestLoad(address, cache);
+}
+uint64_t KYTY_SYSV_ABI ProbeDescriptorLive(uint64_t address, WalkerCachedPage* cache) {
+	(void)LiveTest::EnterSite("walk descriptor");
+	return ProbeGuestLoad(address, cache);
+}
+#endif
+
 void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32_t slot) {
 	Xbyak::Label direct, done, slow;
 	code.mov(code.rax, code.r10);
@@ -318,7 +339,14 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 	code.mov(code.rdi, code.r10);
 	code.lea(code.rsi, code.ptr[code.rdx + cache]);
 #if defined(ANYPS5_KYTY)
+#if defined(KYTY_LIVE_TEST)
+	code.mov(code.rax, reinterpret_cast<uint64_t>(DefersFlatLoad(slot)   ? &ProbeFlatLive
+	                                              : slot == ZeroTestSlot ? &ProbeZeroLive
+	                                              : slot == NoFlatSlot   ? &ProbePointerLive
+	                                                                     : &ProbeDescriptorLive));
+#else
 	code.mov(code.rax, reinterpret_cast<uint64_t>(DefersFlatLoad(slot) ? &ProbeFlatGuestLoad : &ProbeGuestLoad));
+#endif
 #else
 	code.mov(code.rax, reinterpret_cast<uint64_t>(&ProbeGuestLoad));
 #endif

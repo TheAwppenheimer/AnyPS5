@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
@@ -367,7 +368,7 @@ private:
 		}
 	}
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, uint32_t asked = 0) KYTY_REQUIRES(m_lock);
+	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, uint32_t hold = 0, uint32_t asked = 0) KYTY_REQUIRES(m_lock);
 	void                      RegisterImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      UnregisterImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      DeleteImage(ImageId id) KYTY_REQUIRES(m_lock);
@@ -394,6 +395,11 @@ private:
 	void                      UntrackImageTail(ImageId id);
 #if defined(KYTY_LIVE_TEST)
 	void RunLiveTextureCommands() KYTY_REQUIRES(m_lock);
+
+public:
+	void ListMemory(std::vector<LiveTest::MemoryUser>& users);
+
+private:
 #endif
 	[[nodiscard]] static bool PartialDirtyCandidate(const Image& image);
 	[[nodiscard]] bool        TryInvalidatePartial(Image& image, uint64_t address, uint64_t size,
@@ -402,6 +408,10 @@ private:
 	void                      RetrackHoles(Image& image);
 	[[nodiscard]] bool        UploadImageLayers(Image& image);
 	[[nodiscard]] bool        UploadLoadedLevels(Image& image);
+	// Many big textures in one picture stop the game while the card takes them in. Past HoldFrom bytes the others come without their
+	// sharpest level at first, and SharpenImages has some of them made again with it for every picture after that.
+	[[nodiscard]] uint32_t    LevelsToHold(const ImageDesc& desc) KYTY_REQUIRES(m_lock);
+	void                      SharpenImages() KYTY_REQUIRES(m_lock);
 	// The game loads levels long before its descriptors ask for them, and drops some it no longer asks for much later. Only the
 	// levels a view can reach get memory; this gives an image the ones from level on. RefreshImage then fills them.
 	void                      AskLevels(ImageId id, uint32_t level) KYTY_REQUIRES(m_lock);
@@ -525,6 +535,9 @@ private:
 	std::unordered_map<ImageId, ImageId>              m_depth_feedback_copies;
 	std::unordered_map<ImageId, std::vector<ImageId>> m_stencil_copies;
 	ParkedImages                                      m_parked_images;
+	std::deque<std::pair<ImageId, uint64_t>>          m_held_images; // with their serials
+	std::unordered_set<uint64_t>                      m_sharp_addresses;
+	uint64_t                                          m_arrived_bytes = 0; // big textures of this picture
 	std::deque<std::pair<uint64_t, uint64_t>>         m_leaving;           // tick and bytes of evicted images whose memory may not be free yet
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	Common::AnnotatedMutex                            m_pending_meta_lock;

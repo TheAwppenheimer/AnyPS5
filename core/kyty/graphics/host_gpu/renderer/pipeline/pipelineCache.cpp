@@ -38,6 +38,7 @@
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
@@ -72,6 +73,7 @@ constexpr auto SlowCreationSaveInterval = std::chrono::seconds {20};
 constexpr auto DriverCacheTimerPeriod   = std::chrono::milliseconds {250};
 constexpr auto DriverCacheRetryInterval = std::chrono::seconds {30};
 constexpr uint64_t DriverCacheSpareMemory = 4ull * 1024 * 1024 * 1024;
+
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -743,6 +745,7 @@ void GuestReadLog::ReadNow(const Entry& entry, uint8_t* bytes) const {
 }
 
 bool GuestReadLog::ZeroTestHolds(const Entry& entry) const {
+	KYTY_LIVE_SITE("zero test");
 	uint32_t previous = 0;
 	uint32_t current  = 0;
 	std::memcpy(&previous, m_bytes.data() + entry.offset, sizeof(previous));
@@ -942,6 +945,7 @@ static bool SameGuestBytes(const void* guest, const uint8_t* recorded, uint32_t 
 }
 
 bool GuestReadLog::StillValid() const {
+	KYTY_LIVE_SITE("still valid");
 	m_refresh.clear();
 	m_stale = StaleRead::None;
 	if (m_failed) {
@@ -1691,7 +1695,14 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
     : m_graphics(graphics), m_image_heap(image_heap),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+#if defined(KYTY_LIVE_TEST)
+	Log::WriteToConsoleAndLog(fmt::format("[ram] before the driver cache: {} MiB\n", Common::PrivateMemory() >> 20u));
+#endif
 	const bool driver_cache_restored = InitializeDriverCache();
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::MemoryStep(m_graphics, "driver cache loaded");
+	Log::WriteToConsoleAndLog(fmt::format("[ram] driver cache loaded: {} MiB\n", Common::PrivateMemory() >> 20u));
+#endif
 #if defined(ANYPS5_KYTY)
 	if (m_graphics.pipeline_library_enabled) {
 		m_libraries = std::make_unique<PipelineLibraries>(
@@ -1705,7 +1716,13 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	} else {
 		WarmUp(shader_store, driver_cache_restored);
 	}
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::MemoryStep(m_graphics, "pipelines created");
+#endif
 	OpenManifest();
+#if defined(KYTY_LIVE_TEST)
+	Log::WriteToConsoleAndLog(fmt::format("[ram] manifest opened: {} MiB\n", Common::PrivateMemory() >> 20u));
+#endif
 	for (uint32_t i = 0; i < CompileWorkers; i++) {
 		m_workers.emplace_back([this] { CompileWorker(); });
 	}

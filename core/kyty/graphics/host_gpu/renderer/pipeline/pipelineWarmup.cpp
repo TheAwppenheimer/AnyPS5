@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
 #include "common/logging/log.h"
+#include "common/hostStats.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -80,7 +81,36 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
 	    Common::ParallelThreads()));
 
+#if defined(KYTY_LIVE_TEST)
+	Log::WriteToConsoleAndLog(fmt::format("[ram] store read: {} MiB\n", Common::PrivateMemory() >> 20u));
+#endif
 	const auto kept = RestoreStoreRecords(bytes, header, path);
+#if defined(KYTY_LIVE_TEST)
+	{
+		uint64_t insts = 0, memory = 0, sources = 0, blocks = 0, reads = 0, code = 0, phis = 0, info = 0, spec = 0, modules = 0, snap = 0;
+		for (const auto& program: m_program_cache | std::views::values) {
+			const auto& plan = program.resource_plan;
+			insts += plan.value_storage.size() * (sizeof(ShaderRecompiler::IR::Inst) + 16);
+			memory += plan.memory_info.capacity() * sizeof(plan.memory_info[0]);
+			sources += plan.descriptor_sources.capacity() * sizeof(plan.descriptor_sources[0]);
+			blocks += plan.control_flow.capacity() * sizeof(plan.control_flow[0]);
+			reads += plan.srt_reads.capacity() * sizeof(plan.srt_reads[0]);
+			phis += plan.control_phi_predecessors.size() * 64;
+			info += sizeof(program);
+			snap += program.resources.flattened_srt.capacity() * 4;
+			for (const auto& module: program.modules) {
+				modules += sizeof(module);
+				spec += module.specialization.buffers.capacity() * sizeof(module.specialization.buffers[0]) +
+				        module.specialization.images.capacity() * sizeof(module.specialization.images[0]);
+			}
+		}
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[ram] store restored: {} MiB | programs {} of {} bytes = {}, instructions of {} bytes = {}, memory info {}, descriptor sources {}, blocks {}, "
+		    "reads {}, phis {}, snapshots {}, modules of {} bytes = {}, specializations {} MiB\n", Common::PrivateMemory() >> 20u, m_program_cache.size(),
+		    sizeof(Program), info >> 20u, sizeof(ShaderRecompiler::IR::Inst), insts >> 20u, memory >> 20u, sources >> 20u, blocks >> 20u, reads >> 20u,
+		    phis >> 20u, snap >> 20u, sizeof(ShaderModule), modules >> 20u, spec >> 20u));
+	}
+#endif
 	if (kept == 0 && existed) {
 		const auto reason = read_store ? StoreMismatch(bytes, header, stamp) : "could not read the store";
 		Log::WriteToConsoleAndLog(fmt::format("Shader cache: replacing {}: {}\n", Common::PathToString(path), reason));
@@ -204,6 +234,9 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 		}
 		Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
 	}
+#endif
+#if defined(KYTY_LIVE_TEST)
+	Log::WriteToConsoleAndLog(fmt::format("[ram] pipelines created: {} MiB\n", Common::PrivateMemory() >> 20u));
 #endif
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });

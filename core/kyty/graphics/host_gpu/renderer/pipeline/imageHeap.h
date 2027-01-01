@@ -65,6 +65,17 @@ private:
 		}
 	};
 
+#if defined(KYTY_LIVE_TEST)
+public:
+	struct Held {
+		vk::Buffer buffer = nullptr;
+		uint64_t   size   = 0;
+	};
+	// Every slot of every table read since the last draws: what the guest wrote, what is held, which image it is.
+	std::string Report(std::vector<Held>& buffers);
+
+private:
+#endif
 	enum class State : uint8_t { Live, Stale, Buried };
 
 	struct View;
@@ -114,6 +125,7 @@ private:
 		std::vector<uint32_t>              words;
 		std::vector<uint8_t>               dirty_pages;
 		std::unordered_map<uint32_t, uint64_t> dead;
+		uint64_t                           dead_epoch = 0;
 		uint64_t                           draw = 0;
 		uint32_t                           idle = 0;
 		std::vector<std::unique_ptr<View>> views;
@@ -137,6 +149,7 @@ private:
 	void     Drop(Memory& memory);
 	void     UpdateProbes(View& view, uint64_t begin, uint64_t end);
 	void     UpdateProbe(View& view, uint64_t probe);
+	void     RetryDead(Memory& memory);
 	void     Assign(View& view, size_t slot, uint32_t entry);
 	void     Assign(List& list, size_t slot, uint32_t entry);
 	template <typename Owner>
@@ -181,6 +194,8 @@ private:
 	std::vector<uint32_t>                             m_pending;
 	std::vector<uint32_t>                             m_released;
 	std::vector<uint32_t>                             m_held;
+	std::vector<uint32_t>                             m_unloaded;
+	uint64_t                                          m_unloaded_epoch = 0;
 	std::vector<uint32_t>                             m_declined;
 	std::vector<uint32_t>                             m_dcc;
 	std::vector<std::pair<uint64_t, ImageId>>         m_away;

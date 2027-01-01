@@ -28,6 +28,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <map>
 #include <bit>
 #include <cinttypes>
 #include <cstdio>
@@ -343,11 +345,71 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
-ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t asked) {
+#if defined(KYTY_LIVE_TEST)
+namespace {
+struct CollectStats {
+	struct Freed {
+		uint64_t   tick = 0, edges = 0, age = 0;
+		vk::Extent3D extent;
+		vk::Format format = vk::Format::eUndefined;
+		bool       dirty = false;
+	};
+	std::map<uint64_t, Freed> freed;
+	// Of the ones needed again: the same picture, the same shape with other content, another texture. Count and bytes.
+	std::array<std::pair<uint64_t, uint64_t>, 3> kinds {};
+	std::array<std::pair<uint64_t, uint64_t>, 9> holds {}; // LevelsToHold by reason
+	uint64_t held = 0;
+	uint64_t asked = 0, asked_bytes = 0; // since the start
+	uint64_t frees = 0, free_bytes = 0, again = 0, again_bytes = 0, news = 0, new_bytes = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+CollectStats& Collected() {
+	static auto* stats = new CollectStats;
+	return *stats;
+}
+uint64_t LiveEdges(const ImageInfo& info) {
+	uint64_t hash = 14695981039346656037ull;
+	for (uint64_t at = 0; at < info.data.size; at += std::max<uint64_t>(info.data.size / 16, 256)) {
+		const auto address = info.data.address + at;
+		uint64_t word = 0;
+		if (!LibKernel::Memory::TryReadBacking(address, &word, sizeof(word))) continue;
+		hash = (hash ^ word) * 1099511628211ull;
+	}
+	return hash;
+}
+} // namespace
+#endif
+
+ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t hold, uint32_t asked) {
+#if defined(KYTY_LIVE_TEST)
+	{
+		auto& stats = Collected();
+		stats.news++;
+		stats.new_bytes += info.data.size;
+		if (const auto found = stats.freed.find(info.data.address); found != stats.freed.end()) {
+			if (m_gc_tick - found->second.tick <= 300) {
+				stats.again++;
+				stats.again_bytes += info.data.size;
+				const auto& old  = found->second;
+				const bool  same = old.extent == info.extent && old.format == info.pixel_format;
+				auto&       kind = stats.kinds[!same ? 2 : old.dirty || old.edges != LiveEdges(info) ? 1 : 0];
+				kind.first++;
+				kind.second += info.data.size;
+			}
+			stats.freed.erase(found);
+		}
+	}
+#endif
 	KYTY_LIVE_WATCH("new image", info.data.address, info.data.size, 0);
-	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, asked);
+	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, hold, asked);
 	AttachImageVersion(id);
 	RegisterImage(id);
+	if (const auto& image = m_slot_images[id]; image.held_levels != 0) {
+		m_held_images.emplace_back(id, image.serial);
+#if defined(KYTY_LIVE_TEST)
+		Collected().held++;
+#endif
+	}
 	return id;
 }
 
@@ -1308,6 +1370,9 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	if (source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
+	if (source.held_levels != 0) {
+		return; // its sharpest level is not there yet: the copy keeps what guest memory gives it
+	}
 	destination.RefreshComplete();
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
@@ -1354,6 +1419,9 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	TrackImage(destination_id);
 	if (source.IsBufferModified() || source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
+	}
+	if (source.held_levels != 0) {
+		return;
 	}
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
@@ -1850,6 +1918,76 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 }
 
+#if defined(KYTY_LIVE_TEST)
+struct UploadTimer {
+	using Clock = std::chrono::steady_clock;
+	explicit UploadTimer(uint64_t bytes): size(bytes) {}
+	void Obtained() const { obtained = Clock::now(); }
+	~UploadTimer() {
+		static Clock::time_point window;
+		static uint64_t          count, sum, wait0;
+		static double            source_ms, record_ms;
+		const auto now = Clock::now();
+		if (now - window > std::chrono::milliseconds(500)) {
+			if (sum > 100ull * 1024 * 1024) {
+				Log::WriteToConsoleAndLog(fmt::format("[kyty-uploads] {} textures, {} MiB: {:.0f} ms to get the source ({:.0f} ms of it waiting for the GPU), {:.0f} ms to record\n",
+				    count, sum >> 20, source_ms, static_cast<double>(g_stream_wait_ns.load() - wait0) / 1e6, record_ms));
+			}
+			window = begin; count = sum = 0; source_ms = record_ms = 0; wait0 = wait_begin;
+		}
+		count++;
+		sum += size;
+		source_ms += std::chrono::duration<double, std::milli>(obtained - begin).count();
+		record_ms += std::chrono::duration<double, std::milli>(now - obtained).count();
+	}
+	uint64_t                  size;
+	Clock::time_point         begin = Clock::now();
+	uint64_t                  wait_begin = g_stream_wait_ns.load();
+	mutable Clock::time_point obtained = begin;
+};
+#else
+struct UploadTimer {
+	explicit UploadTimer(uint64_t /*bytes*/) {}
+	void Obtained() const {}
+};
+#endif
+
+// MiB made sharp per picture, 0: every texture arrives whole.
+static uint64_t SharpenBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_SHARPEN_MIB");
+		return (value == nullptr ? 0ull : std::strtoull(value, nullptr, 10)) << 20u;
+	}();
+	return bytes;
+}
+
+uint32_t TextureCache::LevelsToHold(const ImageDesc& desc) {
+	constexpr uint64_t HoldFrom = 64ull << 20u;
+	const auto&        info     = desc.info;
+#if defined(KYTY_LIVE_TEST)
+	if (info.data.size >= (2ull << 20u)) {
+		const auto reason = desc.type != BindingType::Texture ? 0 : !info.IsBlock() ? 1 : info.resources.levels < 4 ? 2 : info.resources.layers != 1 ? 3 :
+		                    desc.view_info.base_level != 0 ? 4 : desc.view_info.level_count < 3 ? 5 :
+		                    m_sharp_addresses.contains(info.data.address) ? 6 : m_arrived_bytes < HoldFrom ? 7 : 8;
+		Collected().holds[reason].first++;
+		Collected().holds[reason].second += info.data.size;
+	}
+#endif
+	if (SharpenBytes() == 0 || desc.type != BindingType::Texture || !info.IsBlock() || info.data.size < (2ull << 20u) ||
+	    info.resources.levels < 4 || info.resources.layers != 1 || desc.view_info.base_level != 0 || desc.view_info.level_count < 3) {
+		return 0;
+	}
+	if (m_sharp_addresses.erase(info.data.address) != 0) {
+		return 0;
+	}
+	if (m_arrived_bytes < HoldFrom || m_buffer_cache.HasGpuDirtyBytes(info.data.address, info.data.size)) {
+		m_arrived_bytes += info.data.size;
+		return 0;
+	}
+	m_arrived_bytes += info.data.size / 4;
+	return 1;
+}
+
 static uint32_t LevelsAsked(const TextureCache::ImageDesc& desc) {
 	static const bool wanted = [] {
 		const char* value = std::getenv("KYTY_ASKED_LEVELS");
@@ -1864,9 +2002,42 @@ void TextureCache::AskLevels(ImageId id, uint32_t level) {
 		return;
 	}
 	image.asked_level = level;
+#if defined(KYTY_LIVE_TEST)
+	Collected().asked++;
+	Collected().asked_bytes += image.info.data.size;
+	if (image.IsGpuModified()) LiveTest::Note(fmt::format("asked: 0x{:x} was written by the GPU before its levels came", image.info.data.address));
+#endif
 	if (!image.IsBufferModified()) {
 		image.MarkCpuDirty();
 	}
+}
+
+void TextureCache::SharpenImages() {
+	const auto arrived = std::exchange(m_arrived_bytes, 0);
+	if (m_held_images.empty() || arrived > SharpenBytes()) {
+		return;
+	}
+	uint64_t bytes = 0;
+	uint32_t count = 0;
+	for (auto left = m_held_images.size(); left != 0 && bytes < SharpenBytes(); left--) {
+		const auto [id, serial] = m_held_images.front();
+		m_held_images.pop_front();
+		auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || image->serial != serial || !image->registered || image->held_levels == 0) {
+			continue;
+		}
+		if (image->table_pins != 0 || image->IsGpuModified() || image->IsBufferModified()) {
+			m_held_images.emplace_back(id, serial);
+			continue;
+		}
+		bytes += image->info.data.size;
+		count++;
+		m_sharp_addresses.insert(image->info.data.address);
+		FreeImage(id);
+	}
+#if defined(KYTY_LIVE_TEST)
+	LiveTest::Note(fmt::format("sharpen: {} textures, {} MiB, {} left", count, bytes >> 20u, m_held_images.size()));
+#endif
 }
 
 // Levels the game has not loaded hold nothing: reading, untiling and copying them is wasted.
@@ -1879,7 +2050,9 @@ bool TextureCache::UploadLoadedLevels(Image& image) {
 	if (!part) {
 		return false;
 	}
+	const UploadTimer timer(part->data.size);
 	const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(part->data.address, part->data.size);
+	timer.Obtained();
 	if (source == nullptr) {
 		EXIT("TextureCache: failed to obtain image upload source\n");
 	}
@@ -1918,8 +2091,10 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	if (upload) {
+		const UploadTimer timer(image.info.data.size);
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
+		timer.Obtained();
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
@@ -2977,7 +3152,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			exact.valid        = true;
 		}
 		if (!result) {
-			result         = InsertImage(desc.info, LevelsAsked(desc));
+			result         = InsertImage(desc.info, LevelsToHold(desc), LevelsAsked(desc));
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {
@@ -3309,6 +3484,7 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
                               const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) {
 	auto& image = m_slot_images[id];
+	KYTY_LIVE_WATCH("clear", image.info.data.address, image.info.data.size, std::bit_cast<uint32_t>(clear.depthStencil.depth));
 	const auto aspects = image.info.IsDepth() ? ImageViewOps::DepthAspectMask(image.backing.format)
 	                                          : vk::ImageAspectFlagBits::eColor;
 	EXIT_IF(range.baseMipLevel >= image.info.resources.levels);
@@ -4434,8 +4610,40 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 }
 
 #if defined(KYTY_LIVE_TEST)
+void TextureCache::ListMemory(std::vector<LiveTest::MemoryUser>& users) {
+	std::scoped_lock lock(m_lock);
+	m_slot_images.ForEach([&](ImageId, const Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		if (!image.backing.image || image.backing.allocation == nullptr) return;
+		const auto kind = image.info.IsDepth() ? "depth" : image.usage.render_target ? "target" :
+		                  (image.backing.usage & vk::ImageUsageFlagBits::eStorage) ? "storage" : "sampled";
+		users.push_back({image.backing.allocation, kind, image.info.data.address,
+		                 m_graphics.device.getImageMemoryRequirements(image.backing.image).size, m_gc_tick - image.lru_tick});
+	});
+}
+
 // Debug commands of live.txt: which sampled textures have empty blocks in guest memory, and a fresh upload of all of them.
 [[gnu::noinline]] void TextureCache::RunLiveTextureCommands() {
+	if (LiveTest::TakeImageList()) {
+		std::string text;
+		m_slot_images.ForEach([&](ImageId id, const Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+			if (!image.backing.image || image.backing.allocation == nullptr) return;
+			VmaAllocationInfo placed {};
+			vmaGetAllocationInfo(m_graphics.allocator, image.backing.allocation, &placed);
+			uint64_t bytes = placed.size;
+			for (const auto added: image.backing.added_levels) {
+				vmaGetAllocationInfo(m_graphics.allocator, added, &placed);
+				bytes += placed.size;
+			}
+			const auto& info = image.info;
+			text += fmt::format("I {} {:x} {:x} {} {}x{}x{} l{} a{} f{} refs {} pins {} lru {} seen {} reg {} rt {} depth {} gpu {} serial {} absent {}\n", id.index,
+			                    info.data.address, info.data.size, bytes, info.extent.width, info.extent.height, info.extent.depth,
+			                    info.resources.levels, info.resources.layers, static_cast<uint32_t>(info.pixel_format),
+			                    image.heap_refs.load(std::memory_order_relaxed), image.table_pins, m_gc_tick - image.lru_tick,
+			                    m_gc_tick - image.tick_accessed_last, image.registered ? 1 : 0, image.usage.render_target ? 1 : 0,
+			                    info.IsDepth() ? 1 : 0, image.IsGpuModified() ? 1 : 0, image.serial, image.backing.absent_levels);
+		});
+		LiveTest::Note(fmt::format("images: used {} MiB\n{}", m_total_used_memory >> 20u, text));
+	}
 	const bool list   = LiveTest::TakeTextureList();
 	const bool reload = LiveTest::TakeReload();
 	if (!list && !reload) {
@@ -4512,6 +4720,7 @@ void TextureCache::RunGarbageCollector() {
 		UpdatePendingMetaBoundsLocked();
 	}
 	DiscardParkedImages(0, 0);
+	SharpenImages();
 	if (m_graphics.CanReportMemoryUsage()) {
 		const auto budget = m_graphics.GetTotalMemoryBudget();
 		if (budget != m_memory_budget) {
@@ -4519,6 +4728,75 @@ void TextureCache::RunGarbageCollector() {
 		}
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
+#if defined(KYTY_LIVE_TEST)
+	(void)LiveTest::CollectLimits(m_pressure_gc_memory, m_critical_gc_memory);
+	// Levels that have memory although no view of the image reaches them.
+	static auto asked_last = std::chrono::steady_clock::now();
+	if (std::chrono::steady_clock::now() - asked_last >= std::chrono::seconds(2)) {
+		asked_last = std::chrono::steady_clock::now();
+		struct Sum { uint64_t count = 0, bytes = 0, base = 0, lod = 0; };
+		std::array<Sum, 6> sums {}; // savable, small part, small texture, layered, not block, no view
+		uint64_t whole = 0, absent_bytes = 0, below = 0;
+		m_slot_images.ForEach([&](ImageId, const Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+			const auto& info = image.info;
+			if (!image.backing.image || info.resources.levels < 2 || info.IsDepth()) return;
+			uint32_t base = info.resources.levels, lod = info.resources.levels;
+			for (const auto& view: image.views) {
+				base = std::min(base, view.info.base_level);
+				lod  = std::min(lod, view.info.base_level + view.info.min_lod / 256u);
+			}
+			const auto absent = image.backing.absent_levels;
+			const auto size   = [&](uint32_t from, uint32_t to) {
+				uint64_t bytes = 0;
+				for (auto level = from; level < to && level < info.mip_layout.size(); level++) bytes += info.mip_layout[level].size;
+				return bytes * (info.IsVolume() ? 1u : info.resources.layers);
+			};
+			whole += size(absent, info.resources.levels);
+			absent_bytes += size(0, absent);
+			below += base < absent ? 1u : 0u;
+			const auto unasked = size(absent, base), unasked_lod = size(absent, lod);
+			const auto kind = image.views.empty() ? 5 : !info.IsBlock() ? 4 : info.resources.layers != 1 ? 3 : info.data.size < (1ull << 20u) ? 2 :
+			                  unasked_lod < (1ull << 20u) ? 1 : 0;
+			auto& sum = sums[kind];
+			sum.count += unasked_lod != 0 ? 1u : 0u;
+			sum.bytes += size(absent, info.resources.levels);
+			sum.base += unasked;
+			sum.lod += unasked_lod;
+		});
+		std::string text = fmt::format("asked: textures with levels {} MiB, not loaded by the game {} MiB, views below the first loaded level {}; savable/small part/small/layered/not block/no view (count, MiB in all, below base, below min lod):",
+		                               whole >> 20u, absent_bytes >> 20u, below);
+		for (const auto& sum: sums) text += fmt::format(" {} {} {} {} |", sum.count, sum.bytes >> 20u, sum.base >> 20u, sum.lod >> 20u);
+		LiveTest::Note(text + fmt::format(" asked for later {} ({} MiB)", Collected().asked, Collected().asked_bytes >> 20u));
+	}
+	if (auto& stats = Collected(); std::chrono::steady_clock::now() - stats.last >= std::chrono::seconds(10)) {
+		stats.last = std::chrono::steady_clock::now();
+		std::array<uint64_t, 5> ages {};
+		uint64_t targets = 0, depth = 0, storage = 0, sampled = 0, count = 0;
+		m_slot_images.ForEach([&](ImageId, const Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+			if (!image.backing.image) return;
+			const auto bytes = m_graphics.device.getImageMemoryRequirements(image.backing.image).size;
+			const auto age   = m_gc_tick - image.lru_tick;
+			ages[age <= 2 ? 0 : age <= 16 ? 1 : age <= 160 ? 2 : age <= 600 ? 3 : 4] += bytes;
+			(image.info.IsDepth() ? depth : image.usage.render_target ? targets : (image.backing.usage & vk::ImageUsageFlagBits::eStorage) ? storage : sampled) += bytes;
+			count++;
+		});
+		LiveTest::Note(fmt::format("memory: used {} of {} MiB, limits {} {} {}; images {} MiB used <=2 {} <=16 {} <=160 {} <=600 {} older {} "
+		                           "(targets {} depth {} storage {} sampled {}); {}; in 10 s: new images {} ({} MiB), freed {} ({} MiB), needed again "
+		                           "within 300 frames {} ({} MiB); tick {}",
+		                           m_total_used_memory >> 20u, m_memory_budget >> 20u, m_trigger_gc_memory >> 20u, m_pressure_gc_memory >> 20u,
+		                           m_critical_gc_memory >> 20u, count, ages[0] >> 20u, ages[1] >> 20u, ages[2] >> 20u, ages[3] >> 20u,
+		                           ages[4] >> 20u, targets >> 20u, depth >> 20u, storage >> 20u, sampled >> 20u, m_buffer_cache.MemoryReport(),
+		                           stats.news, stats.new_bytes >> 20u, stats.frees, stats.free_bytes >> 20u, stats.again, stats.again_bytes >> 20u,
+		                           m_gc_tick));
+		std::string more = "again: ";
+		for (const auto& [n, b]: stats.kinds) more += fmt::format("{} ({} MiB) ", n, b >> 20u);
+		more += "same/changed/other | big arrivals not-texture/not-block/levels/layers/base/view/sharp/first64/hold: ";
+		for (const auto& [n, b]: stats.holds) more += fmt::format("{} ({} MiB) ", n, b >> 20u);
+		LiveTest::Note(more + fmt::format("| held {} waiting {}", stats.held, m_held_images.size()));
+		stats.kinds = {}; stats.holds = {}; stats.held = 0;
+		stats.frees = stats.free_bytes = stats.again = stats.again_bytes = stats.news = stats.new_bytes = 0;
+	}
+#endif
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
@@ -4583,6 +4861,15 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			--deletions;
+#if defined(KYTY_LIVE_TEST)
+			{
+				auto& stats = Collected();
+				stats.frees++;
+				stats.free_bytes += owner->info.data.size;
+				stats.freed[owner->info.data.address] = {m_gc_tick, LiveEdges(owner->info), tick - owner->lru_tick, owner->info.extent,
+				                                         owner->info.pixel_format, owner->IsCpuDirty()};
+			}
+#endif
 			if (steady) {
 				const auto bytes = owner->LoadedBytes();
 				m_leaving.emplace_back(tick, bytes);

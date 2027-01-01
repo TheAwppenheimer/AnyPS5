@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -56,6 +57,9 @@ public:
 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool               IsDeviceLocal() const noexcept { return m_device_local; }
+#endif
+#if defined(KYTY_LIVE_TEST)
+	[[nodiscard]] VmaAllocation      Allocation() const noexcept { return m_allocation; }
 #endif
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] bool               InPlace() const noexcept { return m_in_place; }
@@ -110,6 +114,10 @@ private:
 #endif
 	std::span<uint8_t>            m_mapped;
 };
+
+#if defined(KYTY_LIVE_TEST)
+extern std::atomic<uint64_t> g_stream_wait_ns;
+#endif
 
 class StreamBuffer final: public Buffer {
 public:

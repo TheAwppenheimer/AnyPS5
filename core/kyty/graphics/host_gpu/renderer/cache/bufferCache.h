@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/inPlaceMemory.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "kernel/guestStore.h"
 
 #include <array>
@@ -281,6 +282,10 @@ public:
 		return buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size) ? *owner : BufferId {};
 	}
 	void               RunGarbageCollector();
+#if defined(KYTY_LIVE_TEST)
+	[[nodiscard]] std::string MemoryReport();
+	void                      ListMemory(std::vector<LiveTest::MemoryUser>& users);
+#endif
 	[[nodiscard]] bool CommitWriteTicks();
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
 	void RequestFlushForReadbacks() noexcept {
@@ -386,6 +391,9 @@ private:
 	void WaitReadbackQueueCopies(vk::Buffer buffer);
 	void DrainHostCopies();
 	void NoteWrite(uint64_t vaddr, uint64_t size) {
+#if defined(KYTY_LIVE_TEST)
+		LiveTest::NoteWritten(vaddr, size);
+#endif
 		if (m_copy_feedback_entries != 0) InvalidateCopyFeedback(vaddr, size);
 		if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
 			m_pending_writes.emplace_back(vaddr, size);

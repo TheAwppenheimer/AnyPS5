@@ -6,6 +6,7 @@
 #include "common/hackNotice.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
+#include "graphics/host_gpu/renderer/gpuTime.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/frontend/decode/RecordReach.h"
@@ -204,6 +205,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 			GetGpu().SendUrgentCommandSync(
 			    [this, tick] {
 				    if (tick == m_command_scheduler.CurrentTick()) {
+					    KYTY_FLUSH_SITE("wait for a write-back");
 					    m_command_scheduler.Flush();
 				    }
 			    },

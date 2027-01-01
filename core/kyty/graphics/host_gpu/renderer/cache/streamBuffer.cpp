@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <chrono>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
@@ -287,6 +288,10 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
 }
 
+#if defined(KYTY_LIVE_TEST)
+std::atomic<uint64_t> g_stream_wait_ns {0};
+#endif
+
 StreamBuffer::StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
                            uint64_t size)
     : Buffer(graphics, scheduler, usage, 0,
@@ -423,7 +428,13 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {
 			return false;
 		}
+#if defined(KYTY_LIVE_TEST)
+		const auto wait_from = std::chrono::steady_clock::now();
+#endif
 		Scheduler().Wait(watch.tick);
+#if defined(KYTY_LIVE_TEST)
+		g_stream_wait_ns += static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - wait_from).count());
+#endif
 		if (Usage() == MemoryUsage::Download) {
 			Scheduler().WaitPriorityOperations(watch.tick);
 		}

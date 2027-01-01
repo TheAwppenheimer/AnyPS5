@@ -554,6 +554,16 @@ HostStats HostStatsSampler::Sample() {
 	return stats;
 }
 
+
+uint64_t PrivateMemory() {
+#if defined(_WIN32)
+	PROCESS_MEMORY_COUNTERS memory {};
+	return K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)) != 0 ? memory.PagefileUsage : 0;
+#else
+	return 0;
+#endif
+}
+
 uint64_t AvailableMemory() {
 #if defined(_WIN32)
 	MEMORYSTATUSEX status {};

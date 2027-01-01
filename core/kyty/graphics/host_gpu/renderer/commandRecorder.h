@@ -176,6 +176,21 @@ private:
 	Common::SpscQueue<ChunkPtr> m_recycled;
 };
 
+#if defined(KYTY_LIVE_TEST)
+// How many commands of each kind were recorded since the last timestamp of KYTY_GPU_TIME
+struct RecordedKinds {
+	enum Kind : uint32_t { Barrier, BufferCopy, ImageUpload, ImageDownload, ImageCopy, Clear, Fill, Pass, Dispatch, Draw, Query, Other, Count };
+	static constexpr const char* Names[] = {"barrier", "buffer copy", "image upload", "image download", "image copy", "clear", "fill", "pass", "helper dispatch", "helper draw", "query", "other"};
+	static inline std::array<uint8_t, Count> counts {};
+	static void Add(Kind kind) noexcept {
+		if (counts[kind] != 255u) counts[kind]++;
+	}
+};
+#define KYTY_RECORDED(kind) RecordedKinds::Add(RecordedKinds::kind)
+#else
+#define KYTY_RECORDED(kind) static_cast<void>(0)
+#endif
+
 class CommandRecorder {
 public:
 	CommandRecorder() = default;
@@ -227,6 +242,7 @@ public:
 	void beginRendering(const vk::RenderingInfo& rendering) const;
 	void beginRendering(const vk::RenderingInfo* rendering) const { beginRendering(*rendering); }
 	void endRendering() const {
+		KYTY_RECORDED(Pass);
 		if (m_stream == nullptr) {
 			m_direct.endRendering();
 			return;
@@ -235,6 +251,7 @@ public:
 	}
 
 	void beginQuery(vk::QueryPool pool, uint32_t query, vk::QueryControlFlags flags) const {
+		KYTY_RECORDED(Query);
 		if (m_stream == nullptr) {
 			m_direct.beginQuery(pool, query, flags);
 			return;
@@ -242,6 +259,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.beginQuery(pool, query, flags); });
 	}
 	void endQuery(vk::QueryPool pool, uint32_t query) const {
+		KYTY_RECORDED(Query);
 		if (m_stream == nullptr) {
 			m_direct.endQuery(pool, query);
 			return;
@@ -252,6 +270,7 @@ public:
 	void copyQueryPoolResults(vk::QueryPool pool, uint32_t first, uint32_t count, vk::Buffer buffer,
 	                          vk::DeviceSize offset, vk::DeviceSize stride,
 	                          vk::QueryResultFlags flags) const {
+		KYTY_RECORDED(Query);
 		if (m_stream == nullptr) {
 			m_direct.copyQueryPoolResults(pool, first, count, buffer, offset, stride, flags);
 			return;
@@ -262,6 +281,7 @@ public:
 	}
 
 	void dispatch(uint32_t x, uint32_t y, uint32_t z) const {
+		KYTY_RECORDED(Dispatch);
 		if (m_stream == nullptr) {
 			m_direct.dispatch(x, y, z);
 			return;
@@ -270,6 +290,7 @@ public:
 	}
 	void clearAttachments(uint32_t attachment_count, const vk::ClearAttachment* attachments,
 	                      uint32_t rect_count, const vk::ClearRect* rects) const {
+		KYTY_RECORDED(Clear);
 		if (m_stream == nullptr) {
 			m_direct.clearAttachments(attachment_count, attachments, rect_count, rects);
 			return;
@@ -299,6 +320,7 @@ public:
 	}
 	void dispatchBase(uint32_t base_x, uint32_t base_y, uint32_t base_z, uint32_t x, uint32_t y,
 	                  uint32_t z) const {
+		KYTY_RECORDED(Dispatch);
 		if (m_stream == nullptr) {
 			m_direct.dispatchBase(base_x, base_y, base_z, x, y, z);
 			return;
@@ -307,6 +329,7 @@ public:
 		    [=](vk::CommandBuffer c) { c.dispatchBase(base_x, base_y, base_z, x, y, z); });
 	}
 	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+		KYTY_RECORDED(Dispatch);
 		if (m_stream == nullptr) {
 			m_direct.dispatchIndirect(buffer, offset);
 			return;
@@ -315,6 +338,7 @@ public:
 	}
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance) const {
+		KYTY_RECORDED(Draw);
 		if (m_stream == nullptr) {
 			m_direct.draw(vertex_count, instance_count, first_vertex, first_instance);
 			return;
@@ -325,6 +349,7 @@ public:
 	}
 	void drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
 	                 int32_t vertex_offset, uint32_t first_instance) const {
+		KYTY_RECORDED(Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexed(index_count, instance_count, first_index, vertex_offset,
 			                     first_instance);
@@ -336,6 +361,7 @@ public:
 	}
 	void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                  uint32_t stride) const {
+		KYTY_RECORDED(Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirect(buffer, offset, draw_count, stride);
 			return;
@@ -345,6 +371,7 @@ public:
 	}
 	void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                         uint32_t stride) const {
+		KYTY_RECORDED(Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirect(buffer, offset, draw_count, stride);
 			return;
@@ -355,6 +382,7 @@ public:
 	void drawIndirectCount(vk::Buffer buffer, vk::DeviceSize offset, vk::Buffer count_buffer,
 	                       vk::DeviceSize count_offset, uint32_t max_draw_count,
 	                       uint32_t stride) const {
+		KYTY_RECORDED(Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirectCount(buffer, offset, count_buffer, count_offset, max_draw_count,
 			                           stride);
@@ -367,6 +395,7 @@ public:
 	void drawIndexedIndirectCount(vk::Buffer buffer, vk::DeviceSize offset,
 	                              vk::Buffer count_buffer, vk::DeviceSize count_offset,
 	                              uint32_t max_draw_count, uint32_t stride) const {
+		KYTY_RECORDED(Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirectCount(buffer, offset, count_buffer, count_offset,
 			                                  max_draw_count, stride);
@@ -378,6 +407,7 @@ public:
 		});
 	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
+		KYTY_RECORDED(Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawMeshTasksEXT(x, y, z);
 			return;
@@ -437,6 +467,7 @@ public:
 	}
 	template <typename F>
 	void Custom(F&& function) const {
+		KYTY_RECORDED(Other);
 		if (m_stream == nullptr) {
 			function(m_direct);
 			return;
@@ -449,6 +480,7 @@ public:
 	}
 	void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
 	                uint32_t value) const {
+		KYTY_RECORDED(Fill);
 		if (m_stream == nullptr) {
 			m_direct.fillBuffer(buffer, offset, size, value);
 			return;
@@ -457,6 +489,7 @@ public:
 	}
 	void updateBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
 	                  const std::array<uint32_t, 8>& data) const {
+		KYTY_RECORDED(Fill);
 		if (m_stream == nullptr) {
 			m_direct.updateBuffer(buffer, offset, size, data.data());
 			return;

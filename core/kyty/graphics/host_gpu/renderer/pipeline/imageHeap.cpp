@@ -17,7 +17,9 @@
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
+#include <string_view>
 #include <type_traits>
 #include <xxhash.h>
 
@@ -84,6 +86,14 @@ IR::ImageResource ResolutionProfile(const IR::ImageResource& root) {
 	resolved.unfiltered_access_only     = false;
 	resolved.sample_access_only         = false;
 	return resolved;
+}
+
+bool RetryTableTextures() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_RETRY_TABLE_TEXTURES");
+		return value == nullptr || std::string_view(value) != "0";
+	}();
+	return enabled;
 }
 
 std::pair<uint64_t, uint64_t> PageRange(uint64_t base, uint64_t size, size_t begin, size_t end) {
@@ -186,6 +196,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	}
 	if ((*memory)->draw != m_draw) {
 		if (!Refresh(**memory)) return false;
+		RetryDead(**memory);
 		(*memory)->draw = m_draw;
 	}
 	const auto profile = Profile(request.table ? *request.root : IR::ImageHeapResource(*request.root, 0u),
@@ -409,6 +420,26 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	Assign(view, offset, kind == 0u ? 0u : Intern(view, kind, key));
 }
 
+void ImageHeap::RetryDead(Memory& memory) {
+	const auto epoch = m_context.MappingEpoch();
+	if (!RetryTableTextures() || memory.dead_epoch == epoch) return;
+	memory.dead_epoch = epoch;
+	if (memory.dead.empty()) return;
+	const auto dead = std::exchange(memory.dead, {});
+#if defined(KYTY_LIVE_TEST)
+	std::fprintf(stderr, "[kyty-dead] table %llx: %zu entries looked at again\n", static_cast<unsigned long long>(memory.base), dead.size());
+#endif
+	for (auto& view: memory.views) {
+		if (view->overflowed) continue;
+		for (const auto& [slot, hash]: dead) {
+			const auto offset = uint64_t {slot} * 4u;
+			if (offset < view->first || (offset - view->first) % view->step != 0u) continue;
+			const auto probe = (offset - view->first) / view->step;
+			if (probe < view->count) UpdateProbe(*view, probe);
+		}
+	}
+}
+
 void ImageHeap::Assign(View& view, size_t slot, uint32_t entry) {
 	const auto previous = std::exchange(view.slots[slot], entry);
 	if (previous != entry) {
@@ -513,6 +544,7 @@ void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
 	std::erase_if(m_held, released);
+	std::erase_if(m_unloaded, released);
 	std::erase_if(m_dcc, released);
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
@@ -771,6 +803,24 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_held_serial = serial;
 		std::erase_if(m_held, retry);
 	}
+	if (const auto epoch = m_context.MappingEpoch(); m_unloaded_epoch != epoch) {
+		m_unloaded_epoch = epoch;
+#if defined(KYTY_LIVE_TEST)
+		const auto waiting = m_unloaded.size();
+#endif
+		std::erase_if(m_unloaded, [&](uint32_t index) {
+			if (m_elements[index].state != State::Live) return true;
+			if (!resolve(m_elements[index]).image_id) return false;
+			Mark(index, State::Stale);
+			stale = true;
+			return true;
+		});
+#if defined(KYTY_LIVE_TEST)
+		if (waiting != m_unloaded.size()) {
+			std::fprintf(stderr, "[kyty-dead] unloaded: %zu waited, %zu loaded now\n", waiting, waiting - m_unloaded.size());
+		}
+#endif
+	}
 	if (stale) Repoint();
 	for (const auto index: m_pending) {
 		if (m_elements[index].refs == 0u) continue;
@@ -789,6 +839,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			m_declined.push_back(index);
 		} else if (!binding.desc.info.data.Empty()) {
 			m_held.push_back(index);
+		} else if (RetryTableTextures() && m_table_profiles[m_elements[index].key.profile]) {
+			m_unloaded.push_back(index);
 		}
 		m_writes.push_back({index, {nullptr, binding.image_view,
 		                             binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
@@ -801,6 +853,46 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	}
 	WriteDescriptors();
 }
+
+#if defined(KYTY_LIVE_TEST)
+std::string ImageHeap::Report(std::vector<Held>& buffers) {
+	std::string text;
+	auto&       textures = m_context.GetTextureCache();
+	for (const auto& memory: m_memories) {
+		if (memory->draw + 1u < m_draw || memory->views.empty()) continue;
+		std::vector<uint32_t> now(memory->size / 4u);
+		const bool read = LibKernel::Memory::TryReadBufferBacking(memory->base, now.data(), now.size() * 4u);
+		size_t     differ = 0;
+		for (size_t i = 0; read && i < now.size(); i++) differ += now[i] != memory->words[i];
+		text += fmt::format("memory {:x} size {} read {} differ {} dead {} views {} draw {}/{}\n", memory->base, memory->size, read, differ,
+		                    memory->dead.size(), memory->views.size(), memory->draw, m_draw);
+		for (const auto& view: memory->views) {
+			text += fmt::format("view step {} first {} count {} profile {} overflowed {} dirty {}..{} buffer {}\n", view->step, view->first,
+			                    view->count, view->profile, view->overflowed, view->dirty_begin, view->dirty_end, buffers.size());
+			buffers.push_back({view->buffer->Handle(), std::min<uint64_t>(view->buffer->Size(), view->slots.size() * 4u)});
+			for (uint64_t probe = 0; probe < view->count; probe++) {
+				const auto slot  = static_cast<uint32_t>((view->first + probe * view->step) / 4u);
+				const auto entry = view->slots[slot];
+				bool       any   = false;
+				for (uint32_t i = 0; i < 8u && slot + i < memory->words.size(); i++) any |= memory->words[slot + i] != 0u;
+				if (!any && entry == 0u) continue;
+				text += fmt::format("s {} e {:x}", slot, entry);
+				for (uint32_t i = 0; i < 8u && slot + i < memory->words.size(); i++) text += fmt::format(" {:08x}", memory->words[slot + i]);
+				const auto& element = m_elements[entry & ElementMask];
+				const auto* image   = element.image ? textures.m_slot_images.try_get(element.image) : nullptr;
+				text += fmt::format(" | state {} image {} serial {}/{}", static_cast<uint32_t>(element.state), element.image.index,
+				                    element.serial, image != nullptr ? image->serial : 0u);
+				if (image != nullptr) {
+					text += fmt::format(" at {:x} {}x{} levels {}", image->info.data.address, image->info.extent.width, image->info.extent.height,
+					                    image->info.resources.levels);
+				}
+				text += memory->dead.contains(slot) ? " DEAD\n" : "\n";
+			}
+		}
+	}
+	return text;
+}
+#endif
 
 void ImageHeap::WriteDescriptors() {
 	if (m_writes.empty()) return;

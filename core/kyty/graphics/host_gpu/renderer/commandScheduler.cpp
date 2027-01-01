@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/liveTest.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
@@ -544,6 +545,7 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	if (tick >= CurrentTick() && Active() && !m_command.IsInvalid() && GuestGpu::IsGpuThread() &&
 	    HasPendingPriorityOperations()) {
 		m_command.EndRendering();
+		KYTY_FLUSH_SITE("operations of the tick");
 		Flush();
 	}
 #endif
@@ -619,6 +621,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 #endif
 	m_command.End();
 	const auto     tick = m_master.NextTick();
+#if defined(KYTY_LIVE_TEST)
+	if (GpuTime::Enabled()) GpuTime::NoteEnqueued(*this, tick);
+#endif
 	if (m_deferred) {
 		auto* recorded = m_stream.RecordSpecial<RecordedSubmit>(CommandStream::RecordKind::Submit);
 		recorded->info = submit;
@@ -657,8 +662,17 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 
 	vk::Result result;
 	{
+#if defined(KYTY_LIVE_TEST)
+		LiveTest::MemoryStep(graphics, "before submit", tick);
+#endif
 		Common::LockGuard lock(graphics.queue_mutex);
+#if defined(KYTY_LIVE_TEST)
+		if (GpuTime::Enabled() && &m_context.GetCommandScheduler() == this) GpuTime::NoteQueued(tick);
+#endif
 		result = graphics.queue.submit(1, &submit_info, nullptr);
+#if defined(KYTY_LIVE_TEST)
+		LiveTest::MemoryStep(graphics, "submit", tick);
+#endif
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
