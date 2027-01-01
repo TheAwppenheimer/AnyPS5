@@ -165,6 +165,8 @@ void RawSlot(bool sharing) {
 	      "raw: a bound request never takes the module of an empty slot");
 	Check(IR::EmptyBuffersServe(program.plan, zero.snapshot, mixed, bound.specialization) == sharing,
 	      "raw: an empty request takes the module of the bound slot");
+	Check(!IR::EmptyBuffersServe(program.plan, empty.snapshot, empty.specialization, mixed),
+	      "raw: an empty request with the key of the bound slot never takes the module of an empty slot");
 	auto recorded = bound.specialization;
 	recorded.buffers[slot].zero_stride_oob = true;
 	recorded.buffers[slot].packed_stride   = 0;
