@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <unordered_set>
+#include <vector>
 #include <fmt/format.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -265,6 +267,63 @@ void CollectOutput(const Program& program, ShaderStageInputInfo input_info,
 			break;
 		}
 		default: break;
+	}
+}
+
+bool RoundsToInteger(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::FPRoundEven32:
+		case ValueOpcode::FPFloor32:
+		case ValueOpcode::FPCeil32:
+		case ValueOpcode::FPTrunc32:
+		case ValueOpcode::FPFract32:
+		case ValueOpcode::ConvertS32F32:
+		case ValueOpcode::ConvertU32F32: return true;
+		default: return false;
+	}
+}
+
+bool KeepsEqualInputsEqual(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::Phi:
+		case ValueOpcode::BitCastU32F32:
+		case ValueOpcode::BitCastF32U32:
+		case ValueOpcode::SelectF32:
+		case ValueOpcode::SelectU32:
+		case ValueOpcode::FPNeg32:
+		case ValueOpcode::FPAbs32:
+		case ValueOpcode::FPAdd32:
+		case ValueOpcode::FPSub32:
+		case ValueOpcode::FPMul32:
+		case ValueOpcode::FPFma32:
+		case ValueOpcode::FPMad32:
+		case ValueOpcode::FPMin32:
+		case ValueOpcode::FPMax32: return true;
+		default: return false;
+	}
+}
+
+void InterpolateRoundedInputsExactly(const Program& program, const ShaderPixelInputInfo& pixel, std::array<bool, 32>& per_vertex) {
+	std::vector<const Inst*>        open;
+	std::unordered_set<const Inst*> seen;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (RoundsToInteger(inst.GetOpcode())) open.push_back(&inst);
+		}
+	}
+	while (!open.empty()) {
+		const auto* inst = open.back();
+		open.pop_back();
+		for (size_t index = 0; index < inst->NumArgs(); ++index) {
+			const auto* source = inst->Arg(index).Resolve().TryInstruction();
+			if (source == nullptr || !seen.insert(source).second) continue;
+			if (source->GetOpcode() == ValueOpcode::GetAttribute) {
+				const auto input = source->Arg(0).U32();
+				per_vertex[input] |= !ShaderPixelParameterIsFlat(pixel, input);
+			} else if (KeepsEqualInputsEqual(source->GetOpcode())) {
+				open.push_back(source);
+			}
+		}
 	}
 }
 
@@ -723,7 +782,7 @@ static void CollectProvenBufferWrites(Program& program, const ShaderComputeInput
 	}
 }
 
-void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
+void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info, bool exact_rounded_inputs) {
 	if (!program.resource_tracking_complete || program.shader_info_complete) {
 		return Fail(!program.resource_tracking_complete ? "shader resources were not tracked"
 		                                                : "shader info already collected");
@@ -785,6 +844,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 		case ShaderType::TessellationEvaluation:
 		case ShaderType::Mesh: break;
 		case ShaderType::Pixel:
+			if (exact_rounded_inputs) InterpolateRoundedInputsExactly(program, *input_info.pixel, inputs.per_vertex);
 			CollectPixelInputs(input_info.pixel, info, inputs.per_vertex, inputs.components);
 			if (input_info.pixel->object_primitive_id) {
 				if (std::ranges::any_of(info.outputs, [](const StageOutput& output) {

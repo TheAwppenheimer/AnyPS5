@@ -463,6 +463,16 @@ bool F32ProductNoContractionEnabled() {
 	return enabled;
 }
 
+bool RoundedInputsExact() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_EXACT_ROUNDED_INPUTS");
+		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
+		Log::WriteToConsoleAndLog(on ? "rounded pixel inputs: interpolated exactly\n" : "rounded pixel inputs: interpolated by the host\n");
+		return on;
+	}();
+	return enabled;
+}
+
 bool WaterfallLoopsRunOnce() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_WATERFALL_LOOPS");

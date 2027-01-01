@@ -978,7 +978,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			}
 		}
 	}
-	IR::CollectShaderInfo(ir, options.input_info);
+	IR::CollectShaderInfo(ir, options.input_info, options.exact_rounded_inputs);
 	std::string ir_dump;
 	if (options.dump_ir) {
 		ir_dump = MakeIrDump(translated.cfg_dump, ir);

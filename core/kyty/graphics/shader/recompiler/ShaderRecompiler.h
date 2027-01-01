@@ -39,6 +39,7 @@ struct CompileOptions {
 	bool                        plain_mip_stats_variant    = false;
 	bool                        wave_lane_pairs            = false;
 	bool                        flatten_waterfalls         = true;
+	bool                        exact_rounded_inputs       = true;
 };
 
 struct TranslateResult {

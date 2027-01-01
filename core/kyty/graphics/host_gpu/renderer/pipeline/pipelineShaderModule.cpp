@@ -115,6 +115,7 @@ void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t
 	options.rt_emulation       = Config::RayTracingEmulation();
 	options.wave_lane_pairs    = lane_pairs;
 	options.flatten_waterfalls = WaterfallLoopsRunOnce();
+	options.exact_rounded_inputs = RoundedInputsExact();
 }
 
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native) {
@@ -123,6 +124,9 @@ void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, boo
 	}
 	if (stage == ShaderType::Compute && !WaterfallLoopsRunOnce()) {
 		key.push_back(0x57465244u);
+	}
+	if (stage == ShaderType::Pixel && RoundedInputsExact()) {
+		key.push_back(0x45584143u);
 	}
 	if (native && stage == ShaderType::Pixel && RayTracing::NativeTraversals() && Config::RayTracingOracle() != 0) {
 		key.push_back(0x52544f00u | Config::RayTracingOracle());
@@ -235,6 +239,7 @@ ShaderModule PipelineCache::BuildModule(const ProgramKey&                       
 	const auto profile         = SpirvProfile(m_graphics);
 	auto       compile_options = options;
 	compile_options.profile    = &profile;
+	compile_options.exact_rounded_inputs &= m_graphics.fragment_barycentric_enabled;
 	compile_options.plain_mip_stats_variant = key.stage == ShaderType::Pixel;
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), compile_options,
 	                                               specialization, push_data_cursor);

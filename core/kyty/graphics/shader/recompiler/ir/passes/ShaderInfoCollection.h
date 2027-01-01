@@ -5,7 +5,7 @@
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
-void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info);
+void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info, bool exact_rounded_inputs = true);
 
 }
 

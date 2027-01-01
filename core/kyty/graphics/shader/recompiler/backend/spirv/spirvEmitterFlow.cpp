@@ -227,24 +227,26 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	                                  ? IR::StageInputKind::BaryCoordNoPerspective
 	                                  : IR::StageInputKind::BaryCoordSmooth;
 	const auto barycentric      = InputVariableForKind(state, barycentric_kind);
-	uint32_t   sum              = 0;
-	for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+	const auto first            = select(LoadVertexParameter(state, input, 0, chan));
+	uint32_t   sum              = first;
+	for (uint32_t vertex = 1; vertex < 3u; vertex++) {
 		const auto pointer = state.builder.AllocateId();
 		const auto weight  = state.builder.AllocateId();
+		const auto delta   = state.builder.AllocateId();
 		const auto product = state.builder.AllocateId();
+		const auto next    = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAccessChain,
 		                          TypePointer(state, spv::StorageClassInput, TypeF32(state)),
 		                          pointer, barycentric, ConstantU32(state, vertex));
 		state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
-		state.builder.AddFunction(spv::OpFMul, TypeF32(state), product,
-		                          select(LoadVertexParameter(state, input, vertex, chan)), weight);
-		if (vertex == 0u) {
-			sum = product;
-		} else {
-			const auto next = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
-			sum = next;
+		state.builder.AddFunction(spv::OpFSub, TypeF32(state), delta,
+		                          select(LoadVertexParameter(state, input, vertex, chan)), first);
+		state.builder.AddFunction(spv::OpFMul, TypeF32(state), product, delta, weight);
+		for (const auto id: {delta, product, next}) {
+			state.builder.AddAnnotation(spv::OpDecorate, id, spv::DecorationNoContraction);
 		}
+		state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
+		sum = next;
 	}
 	return sum;
 }

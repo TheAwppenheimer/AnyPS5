@@ -559,6 +559,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		    "Some games may render incorrectly or crash.\n");
 	}
 	graphics.shader_image_int64_atomics_enabled = image_atomic_int64.shaderImageInt64Atomics;
+	graphics.fragment_barycentric_enabled = barycentric_supported;
 	graphics.compute_derivative_quads_enabled = compute_derivatives.computeDerivativeGroupQuads == VK_TRUE;
 	graphics.compute_derivative_linear_enabled = compute_derivatives.computeDerivativeGroupLinear == VK_TRUE;
 #if defined(ANYPS5_KYTY)
