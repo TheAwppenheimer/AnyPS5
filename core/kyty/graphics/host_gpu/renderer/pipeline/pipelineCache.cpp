@@ -1150,7 +1150,8 @@ void PipelineCache::Program::PromoteEmptyBuffers(const ShaderRecompiler::IR::Res
 		if (module.shared_variant || candidate.size() != promoted.buffers.size()) continue;
 		for (uint32_t i = 0; i < candidate.size(); i++) {
 			const auto& form = candidate[i];
-			if (form.zero_stride_oob || form.scalar_empty || form == specialization.buffers[i] ||
+			if (!specialization.buffers[i].scalar_empty || form.zero_stride_oob || form.scalar_empty ||
+			    form == specialization.buffers[i] ||
 			    promoted.buffers[i] != specialization.buffers[i] ||
 			    !ShaderRecompiler::IR::EmptyBufferServes(resource_plan, snapshot, i, specialization.buffers[i],
 			                                             form)) {

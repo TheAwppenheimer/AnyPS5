@@ -26,6 +26,8 @@ constexpr std::uint64_t RawHeader = GuestBase + 0x100;
 constexpr std::uint64_t RawCode = GuestBase + 0x800;
 constexpr std::uint64_t FormattedHeader = GuestBase + 0x4100;
 constexpr std::uint64_t FormattedCode = GuestBase + 0x4800;
+constexpr std::uint64_t SwizzledHeader = GuestBase + 0xc100;
+constexpr std::uint64_t SwizzledCode = GuestBase + 0xc800;
 constexpr std::uint64_t Commands = GuestBase + 0x8000;
 constexpr std::uint64_t Input = GuestBase + Block;
 constexpr std::uint64_t Zeros = GuestBase + Block + 0x8000;
@@ -49,6 +51,10 @@ constexpr std::array<std::uint32_t, 7> RawWords{
 };
 constexpr std::array<std::uint32_t, 7> FormattedWords{
     0x34020082, 0xe0001000, 0x80000201, 0xbf8c0000, 0xe0701000, 0x80010201, EndProgram,
+};
+
+constexpr std::array<std::uint32_t, 8> SwizzledWords{
+    0xbf800000, 0x34020082, 0xe0301000, 0x80000201, 0xbf8c0000, 0xe0701000, 0x80010201, EndProgram,
 };
 
 using Sharp = std::array<std::uint32_t, 4>;
@@ -79,6 +85,9 @@ Sharp rowTarget(std::uint32_t row) {
 
 std::vector<Dispatch> dispatches(bool reference) {
     const auto bytes = sharp(Input, Lanes * 4u, Format8UNorm, SwizzleX001);
+    auto swizzled = sharp(Input, Lanes);
+    swizzled[1] |= (4u << 16u) | (1u << 31u);
+    const auto unbound = reference ? sharp(Zeros, Lanes * 4u) : Sharp{};
     std::vector<Dispatch> list{
         {RawCode, reference ? sharp(Zeros, Lanes * 4u) : Sharp{}, rowTarget(0)},
         {RawCode, sharp(Input, Lanes * 4u), rowTarget(1)},
@@ -89,6 +98,9 @@ std::vector<Dispatch> dispatches(bool reference) {
          reference ? sharp(Zeros, Lanes * 4u, Format8UNorm, SwizzleX001)
                    : Sharp{static_cast<std::uint32_t>(Input), static_cast<std::uint32_t>(Input >> 32u), Lanes * 4u, 0u},
          rowTarget(6)},
+        {SwizzledCode, swizzled, rowTarget(7)},
+        {SwizzledCode, unbound, rowTarget(7)},
+        {SwizzledCode, unbound, rowTarget(7)},
     };
     if (!reference) list.push_back({RawCode, sharp(Input, Lanes * 4u), sharp(Output + 3 * Row, 0u)});
     return list;
@@ -148,6 +160,7 @@ void makeCapture(const std::filesystem::path& path, bool reference) {
     const auto commands = dispatchWords(reference);
     writeShader(memory, RawHeader, RawCode, RawWords);
     writeShader(memory, FormattedHeader, FormattedCode, FormattedWords);
+    writeShader(memory, SwizzledHeader, SwizzledCode, SwizzledWords);
     write(memory, Commands, std::span(commands));
     std::vector<std::uint32_t> input(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
@@ -169,6 +182,7 @@ void makeCapture(const std::filesystem::path& path, bool reference) {
     };
     emit({.kind = FrameCallKind::RegisterShader, .address = RawHeader});
     emit({.kind = FrameCallKind::RegisterShader, .address = FormattedHeader});
+    emit({.kind = FrameCallKind::RegisterShader, .address = SwizzledHeader});
     emit({.kind = FrameCallKind::RegisterVideoOutput, .values = {7}});
     emit({.kind = FrameCallKind::DisplayBuffer, .address = Output,
           .values = {0, 0x8000000022000000ull, Width, Height, 0, 0, 0, 0, 0}});
@@ -177,7 +191,7 @@ void makeCapture(const std::filesystem::path& path, bool reference) {
     emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
     emit({.kind = FrameCallKind::End, .accepted = 2});
     writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
-                  "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":4,\"ranges\":1,"
+                  "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":5,\"ranges\":1,"
                   "\"snapshot_bytes\":" + std::to_string(snapshot) +
                   ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
 }
@@ -251,6 +265,7 @@ int main(int argc, char** argv) {
         const char* setting = std::getenv("KYTY_SHARE_EMPTY_BUFFERS");
         const bool sharing = setting == nullptr || std::strcmp(setting, "0") != 0;
         setVariable("KYTY_SHADER_VARIANT_LOG", "1");
+        setVariable("KYTY_GENERIC_COMPUTE_VARIANT", "0");
         const auto expected = replay(tool, root, "reference", true);
         if (!expected.completed) {
             std::cerr << "reference replay did not complete" << (vulkan_required ? "" : "; skipping (no usable Vulkan device?)")
@@ -266,12 +281,12 @@ int main(int argc, char** argv) {
             failure = "the replay with empty buffers failed";
         } else if (result.frame != expected.frame) {
             failure = "an empty buffer did not read as zero, or a write to an empty buffer landed";
-        } else if (count(expected.log, BuildLine) != 2) {
-            failure = "the reference replay did not build exactly one module per shader";
-        } else if (sharing && (builds != 3 || shares == 0)) {
+        } else if (count(expected.log, BuildLine) != 4) {
+            failure = "the reference replay did not build exactly one module per form of a shader";
+        } else if (sharing && (builds != 5 || shares == 0)) {
             failure = "an empty buffer slot built a variant of its own (" + std::to_string(builds) + " builds, " +
                       std::to_string(shares) + " shared)";
-        } else if (!sharing && (builds != 4 || shares != 0)) {
+        } else if (!sharing && (builds != 6 || shares != 0)) {
             failure = "with sharing off, each null slot should build its own variant (" + std::to_string(builds) +
                       " builds, " + std::to_string(shares) + " shared)";
         }
